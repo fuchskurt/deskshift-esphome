@@ -1,0 +1,211 @@
+substitutions:
+  desk_min_height: "62"
+  desk_max_height: "126"
+
+esphome:
+  name: ${name}
+  friendly_name: ${friendly_name}
+
+time:
+  - platform: homeassistant
+    id: ha_time
+
+external_components:
+  - source:
+      type: git
+      url: ${repo_url}
+      ref: ${repo_ref}
+    refresh: 0s
+    components: [standing_desk]
+
+uart:
+  - id: uart_bus
+    tx_pin: ${tx_pin}
+    rx_pin: ${rx_pin}
+    baud_rate: 9600
+
+standing_desk:
+  id: desk_ctrl
+  uart_id: uart_bus
+  height_number: number_deskHeight
+  status_sensor: sensor_desk_status
+  min_height_number: number_deskMinHeight
+  max_height_number: number_deskMaxHeight
+  m1_sensor: sensor_deskm1
+  m2_sensor: sensor_deskm2
+  m3_sensor: sensor_deskm3
+  m4_sensor: sensor_deskm4
+
+sensor:
+  - platform: template
+    name: "Desk M1 Height"
+    id: "sensor_deskm1"
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-1-circle-outline
+
+  - platform: template
+    name: "Desk M2 Height"
+    id: "sensor_deskm2"
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-2-circle-outline
+
+  - platform: template
+    name: "Desk M3 Height"
+    id: "sensor_deskm3"
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-3-circle-outline
+
+  - platform: template
+    name: "Desk M4 Height"
+    id: "sensor_deskm4"
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-4-circle-outline
+
+text_sensor:
+  - platform: template
+    name: "Desk Status"
+    id: "sensor_desk_status"
+    icon: mdi:help-network-outline
+
+button:
+  - platform: template
+    name: "Desk Nudge Up"
+    id: "button_nudgedeskup"
+    icon: mdi:arrow-up-bold-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->nudge_up();
+
+  - platform: template
+    name: "Desk Nudge Down"
+    id: "button_nudgedeskdown"
+    icon: mdi:arrow-down-bold-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->nudge_down();
+
+  - platform: template
+    name: "Desk M1"
+    id: "button_desk_m1"
+    icon: mdi:numeric-1-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->recall_preset(1);
+
+  - platform: template
+    name: "Desk M2"
+    id: "button_desk_m2"
+    icon: mdi:numeric-2-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->recall_preset(2);
+
+  - platform: template
+    name: "Desk M3"
+    id: "button_desk_m3"
+    icon: mdi:numeric-3-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->recall_preset(3);
+
+  - platform: template
+    name: "Desk M4"
+    id: "button_desk_m4"
+    icon: mdi:numeric-4-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->recall_preset(4);
+
+  - platform: template
+    name: "Set Desk M1"
+    id: "button_desk_set_m1"
+    icon: mdi:numeric-1-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->save_preset(1);
+
+  - platform: template
+    name: "Set Desk M2"
+    id: "button_desk_set_m2"
+    icon: mdi:numeric-2-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->save_preset(2);
+
+  - platform: template
+    name: "Set Desk M3"
+    id: "button_desk_set_m3"
+    icon: mdi:numeric-3-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->save_preset(3);
+
+  - platform: template
+    name: "Set Desk M4"
+    id: "button_desk_set_m4"
+    icon: mdi:numeric-4-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->save_preset(4);
+
+  - platform: template
+    name: "Desk Stop"
+    id: "button_desk_stop"
+    icon: mdi:stop-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->stop();
+
+  - platform: restart
+    name: "ESP32 Restart"
+    id: "button_reboot"
+    entity_category: diagnostic
+    device_class: restart
+
+number:
+  - platform: template
+    name: "Desk Height"
+    id: "number_deskHeight"
+    min_value: ${desk_min_height}
+    max_value: ${desk_max_height}
+    step: 0.1
+    unit_of_measurement: "cm"
+    mode: slider
+    internal: false # expose to Homeassistant as a control
+    set_action:
+      - lambda: id(desk_ctrl)->set_height(x);
+
+  - platform: template
+    name: "Min Height"
+    id: "number_deskMinHeight"
+    unit_of_measurement: "cm"
+    min_value: ${desk_min_height}
+    max_value: ${desk_max_height}
+    step: 0.01
+    initial_value: ${desk_min_height}
+    mode: box
+    update_interval: never
+    optimistic: true
+    restore_value: true
+    icon: "mdi:desk"
+    entity_category: config
+    on_value:
+      then:
+        lambda: |
+          id(number_deskHeight)->traits.set_min_value(x);
+
+  - platform: template
+    name: "Max Height"
+    id: "number_deskMaxHeight"
+    unit_of_measurement: "cm"
+    min_value: ${desk_min_height}
+    max_value: ${desk_max_height}
+    step: 0.01
+    initial_value: ${desk_max_height}
+    mode: box
+    update_interval: never
+    optimistic: true
+    restore_value: true
+    icon: "mdi:desk"
+    entity_category: config
+    on_value:
+      then:
+        lambda: |
+          id(number_deskHeight)->traits.set_max_value(x);
