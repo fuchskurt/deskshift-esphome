@@ -25,7 +25,7 @@ ota:
 
 packages:
   standing_desk:
-    url: https://github.com/kufuchs1/standing-desk-esphome
+    url: https://codeberg.org/kurtfuchs/standing-desk-esphome.git
     ref: main
     refresh: 0s
     files:

@@ -1,5 +1,5 @@
 substitutions:
-  repo_url: https://github.com/kufuchs1/standing-desk-esphome
+  repo_url: https://codeberg.org/kurtfuchs/standing-desk-esphome.git
   repo_ref: main
   desk_min_height: "62"
   desk_max_height: "126"
