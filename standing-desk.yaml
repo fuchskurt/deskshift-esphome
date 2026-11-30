@@ -1,0 +1,32 @@
+substitutions:
+  name: standing-desk
+  friendly_name: "Standing Desk"
+  tx_pin: GPIO17 # ESP TX -> desk controller RX
+  rx_pin: GPIO16 # ESP RX <- desk controller TX
+
+esp32:
+  board: esp32dev
+  framework:
+    type: esp-idf
+
+logger:
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+api:
+  encryption:
+    key: !secret standing_desk_enc_key
+
+ota:
+  - platform: esphome
+    password: !secret standing_desk_ota_password
+
+packages:
+  standing_desk:
+    url: https://github.com/kufuchs1/standing-desk-esphome
+    ref: main
+    refresh: 0s
+    files:
+      - standing-desk-controller.yaml

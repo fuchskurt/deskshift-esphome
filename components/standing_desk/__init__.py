@@ -1,6 +1,6 @@
 import esphome.codegen as cg
-import esphome.config_validation as cv
 from esphome.components import number, sensor, text_sensor, uart
+import esphome.config_validation as cv
 from esphome.const import CONF_ID
 
 DEPENDENCIES = ["uart"]
@@ -17,31 +17,33 @@ CONF_MIN_HEIGHT_NUMBER = "min_height_number"
 CONF_MAX_HEIGHT_NUMBER = "max_height_number"
 CONF_PRESET_SENSORS = [f"m{i}_sensor" for i in range(1, 5)]
 
-OPTIONAL_NUMBERS = [
-    (CONF_OFFSET_UP_NUMBER, "set_offset_up_number"),
-    (CONF_OFFSET_DOWN_NUMBER, "set_offset_down_number"),
-    (CONF_MIN_HEIGHT_NUMBER, "set_min_height_number"),
-    (CONF_MAX_HEIGHT_NUMBER, "set_max_height_number"),
-]
+# Optional entity references: config key -> (entity class, setter)
+OPTIONAL_ENTITIES = {
+    CONF_STATUS_SENSOR: (text_sensor.TextSensor, "set_status_sensor"),
+    CONF_OFFSET_UP_NUMBER: (number.Number, "set_offset_up_number"),
+    CONF_OFFSET_DOWN_NUMBER: (number.Number, "set_offset_down_number"),
+    CONF_MIN_HEIGHT_NUMBER: (number.Number, "set_min_height_number"),
+    CONF_MAX_HEIGHT_NUMBER: (number.Number, "set_max_height_number"),
+}
 
 CONFIG_SCHEMA = (
     cv.Schema(
         {
             cv.GenerateID(): cv.declare_id(StandingDesk),
             cv.Required(CONF_HEIGHT_NUMBER): cv.use_id(number.Number),
-            cv.Optional(CONF_STATUS_SENSOR): cv.use_id(text_sensor.TextSensor),
             **{
-                cv.Optional(key): cv.use_id(number.Number)
-                for key, _ in OPTIONAL_NUMBERS
+                cv.Optional(key): cv.use_id(cls)
+                for key, (cls, _) in OPTIONAL_ENTITIES.items()
             },
-            **{
-                cv.Optional(key): cv.use_id(sensor.Sensor)
-                for key in CONF_PRESET_SENSORS
-            },
+            **{cv.Optional(key): cv.use_id(sensor.Sensor) for key in CONF_PRESET_SENSORS},
         }
     )
     .extend(cv.COMPONENT_SCHEMA)
     .extend(uart.UART_DEVICE_SCHEMA)
+)
+
+FINAL_VALIDATE_SCHEMA = uart.final_validate_device_schema(
+    "standing_desk", baud_rate=9600, require_tx=True, require_rx=True
 )
 
 
@@ -50,19 +52,12 @@ async def to_code(config):
     await cg.register_component(var, config)
     await uart.register_uart_device(var, config)
 
-    height_number = await cg.get_variable(config[CONF_HEIGHT_NUMBER])
-    cg.add(var.set_height_number(height_number))
+    cg.add(var.set_height_number(await cg.get_variable(config[CONF_HEIGHT_NUMBER])))
 
-    if CONF_STATUS_SENSOR in config:
-        status_sensor = await cg.get_variable(config[CONF_STATUS_SENSOR])
-        cg.add(var.set_status_sensor(status_sensor))
-
-    for key, setter in OPTIONAL_NUMBERS:
+    for key, (_, setter) in OPTIONAL_ENTITIES.items():
         if key in config:
-            num = await cg.get_variable(config[key])
-            cg.add(getattr(var, setter)(num))
+            cg.add(getattr(var, setter)(await cg.get_variable(config[key])))
 
     for index, key in enumerate(CONF_PRESET_SENSORS):
         if key in config:
-            sens = await cg.get_variable(config[key])
-            cg.add(var.set_preset_sensor(index, sens))
+            cg.add(var.set_preset_sensor(index, await cg.get_variable(config[key])))

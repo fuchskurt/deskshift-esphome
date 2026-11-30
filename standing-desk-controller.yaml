@@ -1,4 +1,6 @@
 substitutions:
+  repo_url: https://github.com/kufuchs1/standing-desk-esphome
+  repo_ref: main
   desk_min_height: "62"
   desk_max_height: "126"
 
@@ -168,7 +170,6 @@ number:
     step: 0.1
     unit_of_measurement: "cm"
     mode: slider
-    internal: false # expose to Homeassistant as a control
     set_action:
       - lambda: id(desk_ctrl)->set_height(x);
 
@@ -187,9 +188,7 @@ number:
     icon: "mdi:desk"
     entity_category: config
     on_value:
-      then:
-        lambda: |
-          id(number_deskHeight)->traits.set_min_value(x);
+      - lambda: id(number_deskHeight)->traits.set_min_value(x);
 
   - platform: template
     name: "Max Height"
@@ -206,6 +205,4 @@ number:
     icon: "mdi:desk"
     entity_category: config
     on_value:
-      then:
-        lambda: |
-          id(number_deskHeight)->traits.set_max_value(x);
+      - lambda: id(number_deskHeight)->traits.set_max_value(x);
