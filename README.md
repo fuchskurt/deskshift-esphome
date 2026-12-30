@@ -44,7 +44,7 @@ lowest height. **Desk Stop** ends the search at any time.
 
 ## Behaviour
 
-- A movement goes on while the ESP32 renews it, every 0.1 s. If it fails or its cable is pulled, the desk stops after half a second.
+- A movement goes on while the ESP32 renews it, every 0.1 s. If it fails or its cable is pulled, the desk begins to stop after half a second and stands at most 0.6 s later.
 - **Desk Stop** is repeated until the desk confirms it.
 - A movement that could not begin within 0.5 s is dropped, also when the desk was away. Settings are only taken while it is connected.
 - A fault keeps the desk at rest until **Acknowledge Fault**. The trigger `on_fault` has its name in `fault`.
@@ -54,6 +54,25 @@ lowest height. **Desk Stop** ends the search at any time.
 
 "Lowest Height" and "Highest Height" limit all movements but the search for the reference. The desk stores them, and accepts only values within its travel. A movement to a height
 beyond them goes to the limit.
+
+## Speed
+
+"Highest Speed" goes from 17 % to 100 % (6.4 mm/s to 38 mm/s) in steps of 1 % and also changes a running movement. The whole way takes 100 s at the lowest
+speed, and the motors may work 120 s in 20 minutes.
+
+## Cover
+
+The cover "Desk" has the same movements for voice control and dashboards: 0 % is the lowest height, 100 % the highest.
+
+## Debug
+
+"Debug Fast Measurements" sends the measurements ten times a second for 10 minutes, to record a movement. Home Assistant adds it disabled: enable it on the
+page of the device, below the diagnostic entities.
+
+## Standby
+
+"Desk Standby" lowers the line `PS` of the controller while the desk sleeps. If the ESP32 loses its supply by that, the desk raises the line again after at most
+10 s and keeps it high until it restarts. The switch is off after each restart of the desk.
 
 ## Stop button
 
@@ -96,9 +115,11 @@ All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses each o
 | `stop()`, `acknowledge()`                                  | Stop, clear the fault                              |
 | `save_preset(n)`, `save_preset(n, cm)`, `clear_preset(n)`  | Presets                                            |
 | `set_lowest(cm)`, `set_highest(cm)`, `clear_range()`       | Heights between which the desk moves               |
-| `set_locked(bool)`, `set_sensitivity(Sensitivity::HIGH)`, `set_speed(50..100)` | Lock, obstacle detection, highest speed     |
+| `set_locked(bool)`, `set_sensitivity(Sensitivity::HIGH)`, `set_speed(17..100)` | Lock, obstacle detection, highest speed     |
+| `set_standby(bool)`                                        | Line `PS` low while the desk sleeps                |
 | `restart_desk()`                                           | Restart, only at rest                              |
-| `is_connected()`, `is_moving()`                            | State                                              |
+| `set_stream_interval(ms)`                                  | Interval of the measurements                       |
+| `is_connected()`, `is_moving()`, `is_raising()`, `is_lowering()`, `get_height()` | State                        |
 
 The [protocol](https://github.com/fuchskurt/DeskShift/blob/HEAD/docs/protocol.md) has all messages.
 

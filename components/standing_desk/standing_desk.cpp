@@ -217,8 +217,8 @@ void StandingDesk::set_link_(Link link) {
     this->order_tries_ = 0;
   }
   if (link == Link::SILENT) {
-    publish(this->status_sensor_, "Disconnected");
     this->last_activity_ = Activity::UNKNOWN;
+    publish(this->status_sensor_, "Disconnected");
   }
 }
 
@@ -413,6 +413,10 @@ void StandingDesk::handle_settings_(Reader reader) {
     preset = to_cm(reader.word());
   if (!reader.ok())
     return;
+  // An older firmware does not send it.
+  const bool is_standby = reader.byte() != 0;
+  if (this->standby_switch_ != nullptr)
+    this->standby_switch_->publish_state(reader.ok() && is_standby);
   if (this->lock_switch_ != nullptr)
     this->lock_switch_->publish_state(is_locked);
   if (this->sensitivity_select_ != nullptr && sensitivity >= 1)
@@ -558,6 +562,8 @@ void StandingDesk::recall_preset(uint8_t preset) {
     this->start_(RequestKind::RECALL, {static_cast<uint8_t>(preset - 1)});
 }
 
+float StandingDesk::get_height() const { return this->is_connected() ? to_cm(this->height_) : NAN; }
+
 void StandingDesk::send_stop_() {
   this->last_stop_ms_ = millis();
   this->stops_left_--;
@@ -625,6 +631,7 @@ void StandingDesk::set_sensitivity(Sensitivity sensitivity) {
   this->order_(RequestKind::SET_SENSITIVITY, {static_cast<uint8_t>(sensitivity)});
 }
 void StandingDesk::set_speed(uint8_t percent) { this->order_(RequestKind::SET_SPEED, {percent}); }
+void StandingDesk::set_standby(bool is_on) { this->order_(RequestKind::SET_STANDBY, {static_cast<uint8_t>(is_on)}); }
 void StandingDesk::restart_desk() { this->order_(RequestKind::RESTART); }
 
 }  // namespace esphome::standing_desk

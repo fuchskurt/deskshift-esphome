@@ -86,9 +86,14 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void set_hot_sensor(binary_sensor::BinarySensor *sens) { this->hot_sensor_ = sens; }
   void set_preset_sensor(uint8_t index, sensor::Sensor *sens) { this->preset_sensors_[index] = sens; }
   void set_lock_switch(switch_::Switch *sw) { this->lock_switch_ = sw; }
+  void set_standby_switch(switch_::Switch *sw) { this->standby_switch_ = sw; }
   void set_sensitivity_select(select::Select *sel) { this->sensitivity_select_ = sel; }
   void set_metric(Metric index, sensor::Sensor *sens) { this->metrics_[index] = sens; }
-  void set_stream_interval(uint32_t millis) { this->stream_interval_ = millis; }
+  // Also while it runs.
+  void set_stream_interval(uint32_t millis) {
+    this->stream_interval_ = millis;
+    this->has_stream_ = false;
+  }
   template<typename F> void add_on_fault_callback(F &&callback) {
     this->fault_callback_.add(std::forward<F>(callback));
   }
@@ -119,11 +124,19 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void clear_range();
   void set_locked(bool is_locked);
   void set_sensitivity(Sensitivity sensitivity);  // HIGH needs the least force
-  void set_speed(uint8_t percent);            // 50-100
+  void set_speed(uint8_t percent);            // 17-100, also during a movement
+  void set_standby(bool is_on);               // lowers PS in the sleep until the desk restarts
   void restart_desk();
 
   bool is_connected() const { return this->link_ == Link::READY; }
   bool is_moving() const { return this->is_renewing_; }
+  bool is_raising() const {
+    return this->last_activity_ == Activity::RAISING || this->last_activity_ == Activity::BACKING_UP;
+  }
+  bool is_lowering() const {
+    return this->last_activity_ == Activity::LOWERING || this->last_activity_ == Activity::BACKING_DOWN;
+  }
+  float get_height() const;  // cm, NAN when it is not known
 
  protected:
   void handle_packet_(const Packet &packet);
@@ -166,6 +179,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
   binary_sensor::BinarySensor *homing_needed_sensor_{nullptr};
   binary_sensor::BinarySensor *hot_sensor_{nullptr};
   switch_::Switch *lock_switch_{nullptr};
+  switch_::Switch *standby_switch_{nullptr};
   select::Select *sensitivity_select_{nullptr};
   std::array<sensor::Sensor *, NUM_PRESETS> preset_sensors_{};
   std::array<sensor::Sensor *, NUM_METRICS> metrics_{};

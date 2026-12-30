@@ -33,6 +33,7 @@ standing_desk:
   homing_needed_sensor: desk_homing_needed
   hot_sensor: desk_hot
   lock_switch: desk_lock
+  standby_switch: desk_standby
   sensitivity_select: desk_sensitivity
   m1_sensor: desk_m1_height
   m2_sensor: desk_m2_height
@@ -84,11 +85,44 @@ binary_sensor:
     id: desk_hot
     device_class: heat
 
+  - platform: template
+    name: "Desk Moving"
+    id: desk_moving
+    device_class: moving
+    lambda: return id(desk_ctrl)->is_raising() || id(desk_ctrl)->is_lowering();
+
+cover:
+  - platform: template
+    name: "Desk"
+    id: desk_cover
+    icon: mdi:desk
+    has_position: true
+    lambda: |-
+      const float height = id(desk_ctrl)->get_height();
+      if (std::isnan(height))
+        return {};
+      return clamp((height - ${desk_min_height}) / (${desk_max_height} - ${desk_min_height}), 0.0f, 1.0f);
+    open_action:
+      - lambda: id(desk_ctrl)->move_up();
+    close_action:
+      - lambda: id(desk_ctrl)->move_down();
+    stop_action:
+      - lambda: id(desk_ctrl)->stop();
+    position_action:
+      - lambda: id(desk_ctrl)->set_height(${desk_min_height} + pos * (${desk_max_height} - ${desk_min_height}));
+
 text_sensor:
   - platform: template
     name: "Desk Status"
     id: desk_status
     icon: mdi:desk
+    on_value:
+      - cover.template.publish:
+          id: desk_cover
+          current_operation: !lambda |-
+            if (id(desk_ctrl)->is_raising())
+              return COVER_OPERATION_OPENING;
+            return id(desk_ctrl)->is_lowering() ? COVER_OPERATION_CLOSING : COVER_OPERATION_IDLE;
 
   - platform: template
     name: "Desk Last Movement"
@@ -116,6 +150,32 @@ switch:
       - lambda: id(desk_ctrl)->set_locked(true);
     turn_off_action:
       - lambda: id(desk_ctrl)->set_locked(false);
+
+  - platform: template
+    name: "Desk Standby"
+    id: desk_standby
+    icon: mdi:power-sleep
+    entity_category: config
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(desk_ctrl)->set_standby(true);
+    turn_off_action:
+      - lambda: id(desk_ctrl)->set_standby(false);
+
+  - platform: template
+    name: "Debug Fast Measurements"
+    id: desk_fast
+    icon: mdi:bug-outline
+    entity_category: diagnostic
+    disabled_by_default: true
+    restore_mode: ALWAYS_OFF
+    optimistic: true
+    on_turn_on:
+      - lambda: id(desk_ctrl)->set_stream_interval(100);
+      - delay: 10min
+      - switch.turn_off: desk_fast
+    on_turn_off:
+      - lambda: id(desk_ctrl)->set_stream_interval(1000);
 
 select:
   - platform: template
@@ -171,13 +231,12 @@ number:
   - platform: template
     name: "Highest Speed"
     id: desk_speed
-    min_value: 50
+    min_value: 17
     max_value: 100
-    step: 5
+    step: 1
     unit_of_measurement: "%"
     mode: slider
     icon: mdi:speedometer
-    entity_category: config
     set_action:
       - lambda: id(desk_ctrl)->set_speed(static_cast<uint8_t>(x));
 
