@@ -2,8 +2,12 @@
 
 #include <cstdio>
 
+#include "esphome/core/defines.h"
 #include "esphome/core/hal.h"
 #include "esphome/core/log.h"
+#ifdef USE_API
+#include "esphome/components/api/api_server.h"
+#endif
 
 namespace esphome::standing_desk {
 
@@ -15,6 +19,13 @@ static const uint32_t STOP_RETRY_MS = 30;
 static const uint8_t STOP_TRIES = 20;
 static const uint32_t GREET_MS = 1000;
 static const uint32_t METRICS_MS = 60000;
+static const uint32_t FAST_MS = 100;
+// The desk counts a way and knows its height when it has rested for 0.1 s.
+static const uint32_t REST_MS = 500;
+// Longest time until a stopped desk rests.
+static const uint32_t WAIT_MS = 3000;
+// Interval of the heights of a moving desk.
+static const uint32_t HEIGHT_MS = 500;
 static const uint32_t SILENCE_MS = 3000;
 // The desk answers within a few milliseconds, and 0.1 s after a sleep.
 static const uint32_t ORDER_MS = 200;
@@ -23,6 +34,9 @@ static const uint8_t ORDER_TRIES = 10;
 static const uint32_t START_MS = 500;
 // Orders that wait at the same time.
 static const size_t ORDERS = 16;
+
+// Distance at which the desk is at a height, in cm.
+static const float NEAR_CM = 0.19f;
 
 // The desk sends milliamperes and millivolts.
 static const float MILLI = 0.001f;
@@ -104,6 +118,21 @@ static bool is_preset(uint8_t preset) {
   return false;
 }
 
+// Name of a request that the desk rejects, for the user.
+static const char *rejection_name(RequestKind kind, const std::vector<uint8_t> &content) {
+  switch (kind) {
+    case RequestKind::RECALL:
+      return "preset empty";
+    case RequestKind::RESTART:
+    case RequestKind::RESET:
+      return "only at rest";
+    case RequestKind::STORE:
+      return content[1] == 0xFF && content[2] == 0xFF ? "homing needed" : "value not possible";
+    default:
+      return "value not possible";
+  }
+}
+
 // NAN means that the value is not known.
 static void publish(number::Number *num, float value) {
   if (num == nullptr)
@@ -114,7 +143,10 @@ static void publish(number::Number *num, float value) {
 }
 
 static void publish(sensor::Sensor *sens, float value) {
-  if (sens != nullptr)
+  if (sens == nullptr)
+    return;
+  const float known = sens->has_state() ? sens->get_raw_state() : INFINITY;
+  if (known != value && !(std::isnan(known) && std::isnan(value)))
     sens->publish_state(value);
 }
 
@@ -126,6 +158,11 @@ static void publish(text_sensor::TextSensor *sens, const std::string &value) {
 static void publish(binary_sensor::BinarySensor *sens, bool value) {
   if (sens != nullptr)
     sens->publish_state(value);
+}
+
+static void invalidate(binary_sensor::BinarySensor *sens) {
+  if (sens != nullptr)
+    sens->invalidate_state();
 }
 
 void StandingDesk::setup() {
@@ -141,8 +178,10 @@ void StandingDesk::dump_config() {
   ESP_LOGCONFIG(TAG,
                 "Standing desk:\n"
                 "  Protocol version: %u\n"
-                "  Stream interval: %u ms",
-                PROTOCOL_VERSION, static_cast<unsigned>(this->stream_interval_));
+                "  Stream interval: %u ms\n"
+                "  Stop on disconnect: %s",
+                PROTOCOL_VERSION, static_cast<unsigned>(this->stream_interval_),
+                YESNO(this->is_stopping_on_disconnect_));
 }
 
 void StandingDesk::loop() {
@@ -158,6 +197,11 @@ void StandingDesk::loop() {
   }
 
   const uint32_t now = millis();
+  // Nobody can stop the desk from afar any more.
+  if (this->is_renewing_ && this->is_watched_ && !this->has_client_()) {
+    ESP_LOGW(TAG, "Movement stopped: Home Assistant is gone");
+    this->stop();
+  }
   if (this->stops_left_ > 0 && now - this->last_stop_ms_ >= STOP_RETRY_MS)
     this->send_stop_();
   if (this->is_renewing_ && now - this->last_renewal_ms_ >= RENEW_MS) {
@@ -171,23 +215,31 @@ void StandingDesk::loop() {
   }
   if (now - this->last_greeting_ms_ >= GREET_MS)
     this->greet_(now);
+  if (this->has_moved_ && !this->is_active() && now - this->last_activity_ms_ >= REST_MS) {
+    this->has_moved_ = false;
+    this->request_(RequestKind::METRICS);
+  }
+  if (this->waiting_presets_ != 0)
+    this->store_waiting_(now);
   this->send_order_(now);
 }
 
 // Ask for all that is missing, and for the state as a sign of life.
 void StandingDesk::greet_(uint32_t now) {
   this->last_greeting_ms_ = now;
-  if (this->has_stream_ && now - this->last_diagnosis_ms_ >= 2 * this->stream_interval_ + SILENCE_MS)
+  if (this->has_stream_ && now - this->last_diagnosis_ms_ >= 2 * this->interval_() + SILENCE_MS)
     this->has_stream_ = false;
   if (!this->has_identity_)
     this->request_(RequestKind::IDENTIFY);
   this->request_(RequestKind::STATUS);
   if (this->link_ == Link::SILENT)
     return;
+  if (!this->has_incident_)
+    this->request_(RequestKind::INCIDENT, {0});
   if (!this->has_settings_)
     this->request_(RequestKind::SETTINGS);
   if (!this->has_stream_)
-    this->stream_tag_ = this->request_(RequestKind::STREAM, word(static_cast<uint16_t>(this->stream_interval_)));
+    this->stream_tag_ = this->request_(RequestKind::STREAM, word(static_cast<uint16_t>(this->interval_())));
   if (this->last_metrics_ms_ == 0 || now - this->last_metrics_ms_ >= METRICS_MS) {
     this->request_(RequestKind::METRICS);
     this->request_(RequestKind::SETTINGS);
@@ -202,9 +254,48 @@ void StandingDesk::forget_() {
   this->has_stream_ = false;
   this->is_renewing_ = false;
   this->drop_starts_();
+  this->waiting_presets_ = 0;
+  this->has_incident_ = false;
+  this->has_moved_ = false;
+  // The last movement of a desk that comes back is no news.
+  this->has_outcome_ = false;
   this->last_metrics_ms_ = 0;
   this->desk_time_ = 0;
 }
+
+// Nothing measures the desk any more. Its settings and counts stay true.
+void StandingDesk::forget_values_() {
+  static const Metric MEASURED[] = {CURRENT_1,  CURRENT_2,  DUTY_1,     DUTY_2, SPEED_1,     SPEED_2,         POSITION_1,
+                                    POSITION_2, PRESSURE_A, PRESSURE_B, SUPPLY, TEMPERATURE, WORKED_RECENTLY, LIFT_WAIT};
+  this->height_ = NO_HEIGHT;
+  this->last_activity_ = Activity::UNKNOWN;
+  this->last_outcome_ = -1;
+  this->publish_height_();
+  for (const Metric metric : MEASURED)
+    this->publish_metric_(metric, NAN);
+  for (auto *sens : {this->homing_needed_sensor_, this->hot_sensor_, this->slowed_sensor_, this->problem_sensor_})
+    invalidate(sens);
+  // The fault itself stays known, so that on_fault does not tell it twice.
+  this->is_fault_told_ = false;
+  publish(this->fault_sensor_, "Unknown");
+}
+
+// Whether somebody who sees the state of the desk can stop it.
+bool StandingDesk::has_client_() const {
+#ifdef USE_API
+  return api::global_api_server != nullptr && api::global_api_server->is_connected(true);
+#else
+  return false;
+#endif
+}
+
+uint32_t StandingDesk::interval_() const { return this->is_fast_ ? FAST_MS : this->stream_interval_; }
+
+void StandingDesk::report_(const std::string &outcome, bool is_refused) {
+  this->outcome_callback_.call(outcome, is_refused);
+}
+
+void StandingDesk::refuse_(const char *reason) { this->report_(std::string("Refused: ") + reason, true); }
 
 void StandingDesk::set_link_(Link link) {
   if (link == this->link_)
@@ -218,9 +309,9 @@ void StandingDesk::set_link_(Link link) {
     this->orders_.clear();
     this->order_tries_ = 0;
   }
-  if (link == Link::SILENT) {
-    this->last_activity_ = Activity::UNKNOWN;
-    publish(this->status_sensor_, "Disconnected");
+  if (link == Link::SILENT || link == Link::INCOMPATIBLE) {
+    this->forget_values_();
+    publish(this->status_sensor_, link == Link::SILENT ? "Disconnected" : "Incompatible");
   }
 }
 
@@ -253,9 +344,10 @@ void StandingDesk::send_order_(uint32_t now) {
     const Order &order = this->orders_.front();
     if (this->order_tries_ > 0 && now - this->last_order_ms_ < ORDER_MS)
       return;
-    // A second start would begin the movement again, and a second restart
-    // would restart the desk twice.
-    const bool is_single = order.is_start || order.kind == RequestKind::RESTART;
+    // A second start would begin the movement again or add its way twice, and
+    // a second restart would restart the desk twice.
+    const bool is_single =
+        order.is_start || order.kind == RequestKind::RESTART || order.kind == RequestKind::RESET;
     const bool is_late = order.is_start && now - order.since_ms >= START_MS;
     if (this->order_tries_ < (is_single ? 1 : ORDER_TRIES) && !is_late) {
       this->order_tries_++;
@@ -266,6 +358,7 @@ void StandingDesk::send_order_(uint32_t now) {
     ESP_LOGW(TAG, "No answer to request 0x%02X", static_cast<unsigned>(order.kind));
     this->orders_.pop_front();
     this->order_tries_ = 0;
+    this->report_("No answer", true);
   }
 }
 
@@ -282,6 +375,9 @@ void StandingDesk::end_order_(uint8_t tag) {
 
 void StandingDesk::handle_packet_(const Packet &packet) {
   const Reader reader(packet.content);
+  // Another protocol may give these another meaning.
+  if (this->link_ == Link::INCOMPATIBLE && static_cast<ReplyKind>(packet.kind) != ReplyKind::IDENTITY)
+    return;
   switch (static_cast<ReplyKind>(packet.kind)) {
     case ReplyKind::DONE:
       if (this->stops_left_ > 0 && packet.tag == this->stop_tag_)
@@ -293,9 +389,15 @@ void StandingDesk::handle_packet_(const Packet &packet) {
       this->end_order_(packet.tag);
       break;
     case ReplyKind::INVALID:
-      if (!this->orders_.empty() && this->order_tries_ > 0 && packet.tag == this->order_tag_)
-        ESP_LOGW(TAG, "The desk rejected request 0x%02X", static_cast<unsigned>(this->orders_.front().kind));
-      this->end_order_(packet.tag);
+      if (!this->orders_.empty() && this->order_tries_ > 0 && packet.tag == this->order_tag_) {
+        const Order order = this->orders_.front();
+        ESP_LOGW(TAG, "The desk rejected request 0x%02X", static_cast<unsigned>(order.kind));
+        this->end_order_(packet.tag);
+        // The old movement does not go on behind a refused one.
+        if (order.is_start)
+          this->stop();
+        this->refuse_(rejection_name(order.kind, order.content));
+      }
       break;
     case ReplyKind::STARTED: {
       Reader content = reader;
@@ -328,6 +430,9 @@ void StandingDesk::handle_packet_(const Packet &packet) {
       break;
     case ReplyKind::METRICS:
       this->handle_metrics_(reader);
+      break;
+    case ReplyKind::INCIDENT:
+      this->handle_incident_(reader);
       break;
     default:
       ESP_LOGD(TAG, "Unhandled message 0x%02X", packet.kind);
@@ -375,7 +480,6 @@ void StandingDesk::handle_status_(Reader reader) {
     return;
 
   this->height_ = height;
-  publish(this->height_number_, to_cm(height));
   if (this->homing_needed_sensor_ != nullptr)
     this->homing_needed_sensor_->publish_state(height == NO_HEIGHT);
   publish(this->hot_sensor_, (flags & FLAG_HOT) != 0);
@@ -383,17 +487,27 @@ void StandingDesk::handle_status_(Reader reader) {
   publish(this->problem_sensor_, fault != 0);
   if (activity != this->last_activity_) {
     this->last_activity_ = activity;
+    this->last_activity_ms_ = millis();
     publish(this->status_sensor_, activity_name(activity));
   }
-  if (fault != this->last_fault_) {
-    const bool is_new = fault != 0;
+  this->has_moved_ |= this->is_active();
+  this->publish_height_();
+  if (fault != this->last_fault_ || !this->is_fault_told_) {
+    const bool is_new = fault != 0 && fault != this->last_fault_;
     this->last_fault_ = fault;
+    this->is_fault_told_ = true;
     publish(this->fault_sensor_, fault_name(fault));
     if (is_new) {
       ESP_LOGE(TAG, "Fault: %s", fault_name(fault));
+      this->has_incident_ = false;
+      this->request_(RequestKind::INCIDENT, {0});
       this->fault_callback_.call(fault_name(fault));
     }
   }
+  // Each movement has its own ticket, so a second refusal is news, too.
+  const bool is_news = this->has_outcome_ && (outcome != this->last_outcome_ || ticket != this->last_ticket_);
+  this->has_outcome_ = true;
+  this->last_ticket_ = ticket;
   const int16_t result = outcome;
   if (result != this->last_outcome_) {
     this->last_outcome_ = result;
@@ -402,8 +516,19 @@ void StandingDesk::handle_status_(Reader reader) {
   if (this->is_renewing_ && ticket == this->ticket_ && outcome != OUTCOME_RUNNING) {
     ESP_LOGD(TAG, "Movement %u ended: %s", ticket, outcome_name(outcome).c_str());
     this->is_renewing_ = false;
-    this->request_(RequestKind::METRICS);
   }
+  if (is_news && outcome > OUTCOME_RUNNING)
+    this->report_(outcome_name(outcome), (outcome & 0xF0) == OUTCOME_REFUSED);
+}
+
+// A moving desk tells its height twenty times a second.
+void StandingDesk::publish_height_() {
+  const uint32_t now = millis();
+  if (this->is_active() && this->height_ != NO_HEIGHT && now - this->last_height_ms_ < HEIGHT_MS)
+    return;
+  this->last_height_ms_ = now;
+  publish(this->height_number_, to_cm(this->height_));
+  publish(this->height_sensor_, to_cm(this->height_));
 }
 
 void StandingDesk::handle_settings_(Reader reader) {
@@ -438,14 +563,7 @@ void StandingDesk::handle_settings_(Reader reader) {
     publish(this->preset_sensors_[i], presets[i]);
 }
 
-void StandingDesk::publish_metric_(Metric metric, float value) {
-  sensor::Sensor *sens = this->metrics_[metric];
-  if (sens == nullptr)
-    return;
-  const float known = sens->has_state() ? sens->get_raw_state() : INFINITY;
-  if (known != value && !(std::isnan(known) && std::isnan(value)))
-    sens->publish_state(value);
-}
+void StandingDesk::publish_metric_(Metric metric, float value) { publish(this->metrics_[metric], value); }
 
 void StandingDesk::handle_diagnosis_(Reader reader) {
   const uint32_t time = reader.number();  // milliseconds since the start of the desk
@@ -476,6 +594,39 @@ void StandingDesk::handle_diagnosis_(Reader reader) {
     this->publish_metric_(READINGS[i],
                           levels[2 + i] == NO_VALUE ? NAN : levels[2 + i] * SCALES[i]);
   this->publish_metric_(WORKED_RECENTLY, levels[8]);
+  // An older firmware does not send it.
+  const uint16_t wait = reader.word();
+  if (reader.ok())
+    this->publish_metric_(LIFT_WAIT, wait == NO_VALUE ? NAN : wait);
+}
+
+// The height and the readings are the last ones that the desk has noted for the fault.
+void StandingDesk::handle_incident_(Reader reader) {
+  const uint8_t number = reader.byte();
+  const uint8_t fault = reader.byte();
+  if (!reader.ok() || number != 0)
+    return;
+  if (fault == 0) {
+    // The desk has restarted, and the text keeps the fault before that.
+    this->has_incident_ = true;
+    return;
+  }
+  reader.number();  // seconds since the start of the desk
+  const float height = to_cm(reader.word());
+  std::array<uint16_t, 6> readings{};
+  for (auto &value : readings)
+    value = reader.word();
+  if (!reader.ok())
+    return;
+  this->has_incident_ = true;
+  char place[16] = "";
+  if (!std::isnan(height))
+    snprintf(place, sizeof(place), " at %.1f cm", height);
+  char text[96];
+  snprintf(text, sizeof(text), "%s%s, %.1f A / %.1f A, %.1f V", fault_name(fault), place, readings[0] * MILLI,
+           readings[1] * MILLI, readings[4] * MILLI);
+  ESP_LOGI(TAG, "Last fault: %s", text);
+  publish(this->last_fault_sensor_, text);
 }
 
 void StandingDesk::handle_metrics_(Reader reader) {
@@ -515,10 +666,11 @@ uint8_t StandingDesk::request_(RequestKind kind, const std::vector<uint8_t> &con
   return this->tag_;
 }
 
-bool StandingDesk::is_ready_(const char *what) const {
+bool StandingDesk::is_ready_(const char *what) {
   if (this->link_ == Link::READY)
     return true;
   ESP_LOGW(TAG, "%s ignored: no compatible desk connected", what);
+  this->refuse_("not connected");
   return false;
 }
 
@@ -528,7 +680,10 @@ void StandingDesk::start_(RequestKind kind, const std::vector<uint8_t> &content)
   this->is_renewing_ = false;
   // A stop that is still repeated would end the new movement.
   this->stops_left_ = 0;
+  this->waiting_presets_ = 0;
   this->drop_starts_();
+  // A local button also works without Home Assistant.
+  this->is_watched_ = this->is_stopping_on_disconnect_ && this->has_client_();
   this->order_(kind, content, true);
 }
 
@@ -545,6 +700,14 @@ void StandingDesk::drop_starts_() {
   }
 }
 
+bool StandingDesk::has_start_() const {
+  for (const Order &order : this->orders_) {
+    if (order.is_start)
+      return true;
+  }
+  return false;
+}
+
 void StandingDesk::home() { this->start_(RequestKind::HOME); }
 void StandingDesk::move_up() { this->start_(RequestKind::TOWARD, {UP}); }
 void StandingDesk::move_down() { this->start_(RequestKind::TOWARD, {DOWN}); }
@@ -552,6 +715,11 @@ void StandingDesk::move_down() { this->start_(RequestKind::TOWARD, {DOWN}); }
 void StandingDesk::set_height(float height_cm) {
   if (!std::isnan(height_cm))
     this->start_(RequestKind::GO, word(from_cm(height_cm)));
+}
+
+void StandingDesk::set_position(float position) {
+  const float lowest = this->get_lowest();
+  this->set_height(lowest + clamp(position, 0.0f, 1.0f) * (this->get_highest() - lowest));
 }
 
 void StandingDesk::move_by(float way_cm) {
@@ -566,6 +734,32 @@ void StandingDesk::recall_preset(uint8_t preset) {
 }
 
 float StandingDesk::get_height() const { return this->is_connected() ? to_cm(this->height_) : NAN; }
+
+float StandingDesk::get_lowest() const {
+  if (!this->is_range_known_)
+    return NAN;
+  return std::isnan(this->range_[0]) ? this->lowest_ : this->range_[0];
+}
+
+float StandingDesk::get_highest() const {
+  if (!this->is_range_known_)
+    return NAN;
+  return std::isnan(this->range_[1]) ? this->highest_ : this->range_[1];
+}
+
+float StandingDesk::get_position() const {
+  const float height = this->get_height();
+  const float lowest = this->get_lowest();
+  const float highest = this->get_highest();
+  if (std::isnan(height) || std::isnan(lowest) || std::isnan(highest) || highest <= lowest)
+    return NAN;
+  if (height <= lowest + NEAR_CM)
+    return 0.0f;
+  if (height >= highest - NEAR_CM)
+    return 1.0f;
+  // Only a desk at its end is closed or open.
+  return clamp(roundf((height - lowest) / (highest - lowest) * 100.0f), 1.0f, 99.0f) / 100.0f;
+}
 
 void StandingDesk::send_stop_() {
   this->last_stop_ms_ = millis();
@@ -587,7 +781,42 @@ void StandingDesk::acknowledge() {
   this->order_(RequestKind::ACKNOWLEDGE);
 }
 
-void StandingDesk::save_preset(uint8_t preset) { this->save_preset(preset, NAN); }
+void StandingDesk::save_preset(uint8_t preset) {
+  if (!is_preset(preset) || !this->is_ready_("Preset"))
+    return;
+  const bool is_backing =
+      this->last_activity_ == Activity::BACKING_DOWN || this->last_activity_ == Activity::BACKING_UP;
+  if (this->is_renewing_ || this->has_start_() || is_backing) {
+    ESP_LOGW(TAG, "Preset %u ignored: the desk moves", preset);
+    this->refuse_("desk moves");
+    return;
+  }
+  const uint32_t now = millis();
+  if (!this->is_active() && now - this->last_activity_ms_ >= REST_MS) {
+    this->save_preset(preset, NAN);
+    return;
+  }
+  // A stopped desk still runs on.
+  this->waiting_presets_ |= 1 << (preset - 1);
+  this->waiting_since_ms_ = now;
+}
+
+// Store the presets that wait for the end of a stop.
+void StandingDesk::store_waiting_(uint32_t now) {
+  const bool is_backing =
+      this->last_activity_ == Activity::BACKING_DOWN || this->last_activity_ == Activity::BACKING_UP;
+  if (is_backing || now - this->waiting_since_ms_ >= WAIT_MS) {
+    this->waiting_presets_ = 0;
+    this->refuse_("desk moves");
+  } else if (!this->is_active() && now - this->last_activity_ms_ >= REST_MS) {
+    const uint8_t presets = this->waiting_presets_;
+    this->waiting_presets_ = 0;
+    for (uint8_t preset = 1; preset <= NUM_PRESETS; preset++) {
+      if ((presets & (1 << (preset - 1))) != 0)
+        this->save_preset(preset, NAN);
+    }
+  }
+}
 
 void StandingDesk::save_preset(uint8_t preset, float height_cm) {
   if (!is_preset(preset))
@@ -613,10 +842,11 @@ void StandingDesk::set_highest(float height_cm) {
 }
 
 // Whether the other limit is known, which goes to the desk with a new one.
-bool StandingDesk::has_range_() const {
+bool StandingDesk::has_range_() {
   if (this->is_range_known_)
     return true;
   ESP_LOGW(TAG, "Limit ignored: the desk has not told its settings yet");
+  this->refuse_("not connected");
   return false;
 }
 
@@ -636,5 +866,7 @@ void StandingDesk::set_sensitivity(Sensitivity sensitivity) {
 void StandingDesk::set_speed(uint8_t percent) { this->order_(RequestKind::SET_SPEED, {percent}); }
 void StandingDesk::set_descent(uint8_t percent) { this->order_(RequestKind::SET_DESCENT, {percent}); }
 void StandingDesk::restart_desk() { this->order_(RequestKind::RESTART); }
+void StandingDesk::forget_lessons() { this->order_(RequestKind::FORGET_LESSONS); }
+void StandingDesk::reset_desk() { this->order_(RequestKind::RESET); }
 
 }  // namespace esphome::standing_desk

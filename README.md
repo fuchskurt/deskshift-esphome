@@ -42,21 +42,39 @@ After the first installation, and after the faults that spoil the position, the 
 the height has no value. Clear the space below the desk and press **Find Reference**. The desk lifts 1 cm, sinks to its lower end and lifts to the
 lowest height. **Desk Stop** ends the search at any time.
 
+Without a reference, **Desk Up** and **Desk Nudge Up** still lift the desk, at most 6 cm for each press, for example off an object below it. All other
+movements need the reference.
+
 ## Behaviour
 
 - A movement goes on while the ESP32 renews it, every 0.1 s. If it fails or its cable is pulled, the desk begins to stop after half a second and stands at most 0.6 s later.
-- **Desk Stop** is repeated until the desk confirms it.
+- A movement also stops when the last connection with Home Assistant that it began with is lost, because nobody can stop it from there any more. That
+  includes a search for the reference and a movement by a local button. `stop_on_disconnect: false` turns this off. A Home Assistant that dies without
+  closing its connection is noticed only after some minutes, so a [push button](#stop-button) is the reliable stop.
+- **Desk Stop** stops quickly and is repeated until the desk confirms it. Movements that end in another way slow down softly.
+- **Desk Nudge Up** and **Desk Nudge Down** add up: five presses are 5 cm. During a movement to a height or a preset they change its target. To end a
+  movement, use **Desk Stop**.
+- **Set Desk M1** to **M4** store the height of the resting desk. Right after a stop they wait until it rests, and during a movement they are refused.
 - A movement that could not begin within 0.5 s is dropped, also when the desk was away. Settings are only taken while it is connected.
 - A fault keeps the desk at rest until **Acknowledge Fault**. The trigger `on_fault` has its name in `fault`.
 - "Desk Overloaded" is on when the supply was too weak or the load too high for the speed, so that the desk got slower. It goes off with the next movement.
 - "Desk Problem" (a fault), "Desk Needs Reference", "Desk Needs Rest" and "Desk Overloaded" are of the class `problem`, so Home Assistant shows them with
   the maintenance of the room.
-- "Desk Last Movement" tells why a movement ended or did not start.
+- "Desk Last Movement" tells why a movement ended or did not start. The event "Desk Movement Result" has the same texts and is new each time, also for a
+  second refusal with the same reason. It also tells rejected requests, such as an empty preset, and those without an answer.
+- While the motors are hot or the supply was weak, the desk does not lift. "Desk Can Lift In" tells the seconds until then. It is unknown while the
+  controller is too warm, and can be 30 s old while the desk sleeps. **Desk Up** right after a way down gives back at most 6 cm of it and ends as "Stopped: motors
+  need a rest" or "Stopped: supply too low".
+- "Desk Last Fault" keeps the last fault with its height, the currents of both motors and the supply after it is acknowledged. The values are not the peaks.
+- When the desk is away, its height, measurements and problems are unknown. A cover has no unknown state and keeps its position: "Desk Connected" tells it.
 
 ## Heights
 
 "Lowest Height" and "Highest Height" limit all movements but the search for the reference. The desk stores them, and accepts only values within its travel. A movement to a height
 beyond them goes to the limit.
+
+"Desk Measured Height" is the height for automations and statistics. "Desk Height" is the control, and shows the same value. Both change at most twice a second
+during a movement.
 
 ## Speed
 
@@ -67,7 +85,8 @@ speed, and the motors may work 120 s in 20 minutes.
 
 ## Cover
 
-The cover "Desk" has the same movements for voice control and dashboards: 0 % is the lowest height, 100 % the highest.
+The cover "Desk" has the same movements for voice control and dashboards: 0 % is "Lowest Height", 100 % is
+"Highest Height". When these change, a stored percentage means another height. A desk beyond them shows 0 % or 100 %.
 
 ## Debug
 
@@ -97,13 +116,19 @@ standing_desk:
   id: desk_ctrl
   uart_id: uart_bus
   stream_interval: 1s       # measurements, 50ms to 60s
+  stop_on_disconnect: true  # the default
   height_number: desk_height
+  height_sensor: desk_measured_height
   metrics:
     current_1: desk_current_1
   on_fault:
     - logger.log:
         format: "Desk: %s"
         args: [fault.c_str()]
+  on_outcome:               # the end of a movement, or a request that failed
+    - logger.log:
+        format: "Desk: %s, refused: %d"
+        args: [outcome.c_str(), is_refused]
 ```
 
 All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses each of them and has all metrics. For lambdas:
@@ -111,6 +136,7 @@ All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses each o
 | Method                                                     | Effect                                             |
 | ---------------------------------------------------------- | -------------------------------------------------- |
 | `set_height(cm)`, `move_by(cm)`, `move_up()`, `move_down()` | Movement to a height, by a way or to an end        |
+| `set_position(0..1)`                                       | Movement to a place between both limits            |
 | `recall_preset(1..4)`, `home()`                            | Movement to a preset, search for the reference     |
 | `stop()`, `acknowledge()`                                  | Stop, clear the fault                              |
 | `save_preset(n)`, `save_preset(n, cm)`, `clear_preset(n)`  | Presets                                            |
@@ -118,8 +144,14 @@ All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses each o
 | `set_locked(bool)`, `set_sensitivity(Sensitivity::HIGH)`, `set_speed(17..100)` | Lock, obstacle detection, highest speed     |
 | `set_descent(17..100)`                                     | Highest speed downwards                            |
 | `restart_desk()`                                           | Restart, only at rest                              |
-| `set_stream_interval(ms)`                                  | Interval of the measurements                       |
-| `is_connected()`, `is_moving()`, `is_raising()`, `is_lowering()`, `get_height()` | State                        |
+| `forget_lessons()`                                         | Clears what the desk has learned from its ways, for example after a change of the tabletop |
+| `reset_desk()`                                             | Clears position, settings, presets, counts and lessons, only at rest |
+| `set_stream_interval(ms)`, `set_fast_measurements(bool)`   | Interval of the measurements, or 0.1 s             |
+| `is_connected()`, `is_active()`, `is_raising()`, `is_lowering()` | State. `is_active()` includes the search for the reference |
+| `is_moving()`                                              | Whether the ESP32 renews a movement                |
+| `get_height()`, `get_lowest()`, `get_highest()`, `get_position()` | Height and limits in cm, place between them from 0 to 1. NAN if unknown |
+
+`ForgetTime` has no method, because it takes the protection of the motors from heat away.
 
 The [protocol](https://github.com/fuchskurt/DeskShift/blob/HEAD/docs/protocol.md) has all messages.
 

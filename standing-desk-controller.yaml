@@ -22,6 +22,7 @@ standing_desk:
   uart_id: uart_bus
   stream_interval: 1s
   height_number: desk_height
+  height_sensor: desk_measured_height
   lowest_number: desk_lowest
   highest_number: desk_highest
   speed_number: desk_speed
@@ -29,6 +30,7 @@ standing_desk:
   status_sensor: desk_status
   outcome_sensor: desk_outcome
   fault_sensor: desk_fault
+  last_fault_sensor: desk_last_fault
   firmware_sensor: desk_firmware
   connected_sensor: desk_connected
   homing_needed_sensor: desk_homing_needed
@@ -55,6 +57,7 @@ standing_desk:
     supply: desk_supply
     temperature: desk_temperature
     worked_recently: desk_worked_recently
+    lift_wait: desk_lift_wait
     uptime: desk_uptime
     movements: desk_movements
     distance: desk_distance
@@ -69,6 +72,10 @@ standing_desk:
     crooked: desk_crooked
     frames: desk_frames
     damaged_frames: desk_damaged_frames
+  on_outcome:
+    - event.trigger:
+        id: desk_event
+        event_type: !lambda return outcome;
 
 binary_sensor:
   - platform: template
@@ -105,7 +112,7 @@ binary_sensor:
     name: "Desk Moving"
     id: desk_moving
     device_class: moving
-    lambda: return id(desk_ctrl)->is_raising() || id(desk_ctrl)->is_lowering();
+    lambda: return id(desk_ctrl)->is_active();
 
 cover:
   - platform: template
@@ -114,10 +121,10 @@ cover:
     icon: mdi:desk
     has_position: true
     lambda: |-
-      const float height = id(desk_ctrl)->get_height();
-      if (std::isnan(height))
+      const float position = id(desk_ctrl)->get_position();
+      if (std::isnan(position))
         return {};
-      return clamp((height - ${desk_min_height}) / (${desk_max_height} - ${desk_min_height}), 0.0f, 1.0f);
+      return position;
     open_action:
       - lambda: id(desk_ctrl)->move_up();
     close_action:
@@ -125,7 +132,7 @@ cover:
     stop_action:
       - lambda: id(desk_ctrl)->stop();
     position_action:
-      - lambda: id(desk_ctrl)->set_height(${desk_min_height} + pos * (${desk_max_height} - ${desk_min_height}));
+      - lambda: id(desk_ctrl)->set_position(pos);
 
 text_sensor:
   - platform: template
@@ -151,10 +158,51 @@ text_sensor:
     icon: mdi:alert-circle-outline
 
   - platform: template
+    name: "Desk Last Fault"
+    id: desk_last_fault
+    icon: mdi:history
+    entity_category: diagnostic
+
+  - platform: template
     name: "Desk Firmware"
     id: desk_firmware
     icon: mdi:chip
     entity_category: diagnostic
+
+# The types are the texts of "Desk Last Movement", and those of the requests that do not reach a movement.
+event:
+  - platform: template
+    name: "Desk Movement Result"
+    id: desk_event
+    icon: mdi:flag-checkered
+    event_types:
+      - "Arrived"
+      - "Stopped"
+      - "Expired"
+      - "Obstacle"
+      - "Failed"
+      - "Refused: already there"
+      - "Refused: fault, acknowledge it first"
+      - "Refused: motors need a rest"
+      - "Refused: locked"
+      - "Refused: homing needed"
+      - "Refused: sensors not ready"
+      - "Refused: supply too low"
+      - "Refused: unknown reason"
+      - "Refused: preset empty"
+      - "Refused: value not possible"
+      - "Refused: only at rest"
+      - "Refused: desk moves"
+      - "Refused: not connected"
+      - "Stopped: already there"
+      - "Stopped: fault, acknowledge it first"
+      - "Stopped: motors need a rest"
+      - "Stopped: locked"
+      - "Stopped: homing needed"
+      - "Stopped: sensors not ready"
+      - "Stopped: supply too low"
+      - "Stopped: unknown reason"
+      - "No answer"
 
 switch:
   - platform: template
@@ -176,11 +224,11 @@ switch:
     restore_mode: ALWAYS_OFF
     optimistic: true
     on_turn_on:
-      - lambda: id(desk_ctrl)->set_stream_interval(100);
+      - lambda: id(desk_ctrl)->set_fast_measurements(true);
       - delay: 10min
       - switch.turn_off: desk_fast
     on_turn_off:
-      - lambda: id(desk_ctrl)->set_stream_interval(1000);
+      - lambda: id(desk_ctrl)->set_fast_measurements(false);
 
 select:
   - platform: template
@@ -395,6 +443,15 @@ button:
 
 sensor:
   - platform: template
+    name: "Desk Measured Height"
+    id: desk_measured_height
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    device_class: distance
+    state_class: measurement
+    icon: mdi:desk
+
+  - platform: template
     name: "Desk M1 Height"
     id: desk_m1_height
     unit_of_measurement: "cm"
@@ -535,6 +592,13 @@ sensor:
     icon: mdi:timer-outline
     entity_category: diagnostic
     state_class: measurement
+    unit_of_measurement: "s"
+
+  - platform: template
+    name: "Desk Can Lift In"
+    id: desk_lift_wait
+    accuracy_decimals: 0
+    icon: mdi:timer-sand
     unit_of_measurement: "s"
 
   - platform: template

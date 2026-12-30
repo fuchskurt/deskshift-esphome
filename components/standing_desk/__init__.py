@@ -16,9 +16,16 @@ FaultTrigger = standing_desk_ns.class_(
     "FaultTrigger", automation.Trigger.template(cg.std_string)
 )
 
+OutcomeTrigger = standing_desk_ns.class_(
+    "OutcomeTrigger", automation.Trigger.template(cg.std_string, cg.bool_)
+)
+
 CONF_HEIGHT_NUMBER = "height_number"
+CONF_HEIGHT_SENSOR = "height_sensor"
 CONF_ON_FAULT = "on_fault"
+CONF_ON_OUTCOME = "on_outcome"
 CONF_RX_BUFFER_SIZE = "rx_buffer_size"
+CONF_STOP_ON_DISCONNECT = "stop_on_disconnect"
 CONF_STREAM_INTERVAL = "stream_interval"
 
 # Bytes that arrive while the ESP is busy elsewhere.
@@ -35,6 +42,7 @@ TEXT_SENSORS = {
     "status_sensor": "set_status_sensor",
     "outcome_sensor": "set_outcome_sensor",
     "fault_sensor": "set_fault_sensor",
+    "last_fault_sensor": "set_last_fault_sensor",
     "firmware_sensor": "set_firmware_sensor",
 }
 BINARY_SENSORS = {
@@ -60,6 +68,7 @@ METRICS = [
     "supply",
     "temperature",
     "worked_recently",
+    "lift_wait",
     "uptime",
     "movements",
     "distance",
@@ -87,11 +96,13 @@ CONFIG_SCHEMA = (
             **{cv.Optional(key): cv.use_id(text_sensor.TextSensor) for key in TEXT_SENSORS},
             **{cv.Optional(key): cv.use_id(binary_sensor.BinarySensor) for key in BINARY_SENSORS},
             **{cv.Optional(key): cv.use_id(sensor.Sensor) for key in PRESET_SENSORS},
+            cv.Optional(CONF_HEIGHT_SENSOR): cv.use_id(sensor.Sensor),
             cv.Optional(CONF_LOCK_SWITCH): cv.use_id(switch.Switch),
             cv.Optional(CONF_SENSITIVITY_SELECT): cv.use_id(select.Select),
             cv.Optional(CONF_METRICS, default={}): cv.Schema(
                 {cv.Optional(key): cv.use_id(sensor.Sensor) for key in METRICS}
             ),
+            cv.Optional(CONF_STOP_ON_DISCONNECT, default=True): cv.boolean,
             cv.Optional(CONF_STREAM_INTERVAL, default="1s"): cv.All(
                 cv.positive_time_period_milliseconds,
                 cv.Range(
@@ -100,6 +111,9 @@ CONFIG_SCHEMA = (
             ),
             cv.Optional(CONF_ON_FAULT): automation.validate_automation(
                 {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(FaultTrigger)}
+            ),
+            cv.Optional(CONF_ON_OUTCOME): automation.validate_automation(
+                {cv.GenerateID(CONF_TRIGGER_ID): cv.declare_id(OutcomeTrigger)}
             ),
         }
     )
@@ -132,6 +146,8 @@ async def to_code(config):
     for index, key in enumerate(PRESET_SENSORS):
         if key in config:
             cg.add(var.set_preset_sensor(index, await cg.get_variable(config[key])))
+    if CONF_HEIGHT_SENSOR in config:
+        cg.add(var.set_height_sensor(await cg.get_variable(config[CONF_HEIGHT_SENSOR])))
     if CONF_LOCK_SWITCH in config:
         cg.add(var.set_lock_switch(await cg.get_variable(config[CONF_LOCK_SWITCH])))
     if CONF_SENSITIVITY_SELECT in config:
@@ -140,8 +156,14 @@ async def to_code(config):
         if key in config[CONF_METRICS]:
             metric = cg.RawExpression(f"standing_desk::{key.upper()}")
             cg.add(var.set_metric(metric, await cg.get_variable(config[CONF_METRICS][key])))
+    cg.add(var.set_stop_on_disconnect(config[CONF_STOP_ON_DISCONNECT]))
     cg.add(var.set_stream_interval(config[CONF_STREAM_INTERVAL]))
 
     for conf in config.get(CONF_ON_FAULT, []):
         trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
         await automation.build_automation(trigger, [(cg.std_string, "fault")], conf)
+    for conf in config.get(CONF_ON_OUTCOME, []):
+        trigger = cg.new_Pvariable(conf[CONF_TRIGGER_ID], var)
+        await automation.build_automation(
+            trigger, [(cg.std_string, "outcome"), (cg.bool_, "is_refused")], conf
+        )

@@ -36,6 +36,8 @@ enum class RequestKind : uint8_t {
   SET_SPEED = 0x25,
   SET_DESCENT = 0x27,
   RESTART = 0x30,
+  FORGET_LESSONS = 0x32,
+  RESET = 0x33,
 };
 
 enum class ReplyKind : uint8_t {
