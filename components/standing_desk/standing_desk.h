@@ -174,6 +174,11 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void handle_diagnosis_(Reader reader);
   void handle_metrics_(Reader reader);
   void handle_incident_(Reader reader);
+  // Outcome that on_outcome still has to tell.
+  struct Result {
+    std::string outcome;
+    bool is_refused;
+  };
   // Request that is repeated until its answer.
   struct Order {
     RequestKind kind;
@@ -187,6 +192,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void forget_();
   void forget_values_();
   void report_(const std::string &outcome, bool is_refused);
+  void tell_outcomes_();
   void refuse_(const char *reason);
   bool has_client_() const;
   bool has_start_() const;
@@ -229,6 +235,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
 
   Parser parser_;
   std::deque<Order> orders_;
+  std::vector<Result> outcomes_;
   uint32_t stream_interval_{1000};
   uint32_t desk_time_{0};
   uint32_t last_activity_ms_{0};

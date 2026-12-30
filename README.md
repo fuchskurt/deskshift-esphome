@@ -50,8 +50,10 @@ movements need the reference.
 - A movement goes on while the ESP32 renews it, every 0.1 s. If it fails or its cable is pulled, the desk begins to stop after half a second and stands at most 0.6 s later.
 - A movement also stops when the last connection with Home Assistant that it began with is lost, because nobody can stop it from there any more. That
   includes a search for the reference and a movement by a local button. `stop_on_disconnect: false` turns this off. A Home Assistant that dies without
-  closing its connection is noticed only after some minutes, so a [push button](#stop-button) is the reliable stop.
-- **Desk Stop** stops quickly and is repeated until the desk confirms it. Movements that end in another way slow down softly.
+  closing its connection is noticed only after some minutes, and an open `esphome logs` counts
+  as a connection, too, so a [push button](#stop-button) is the reliable stop.
+- **Desk Stop** stops quickly and is repeated until the desk confirms it. A lock, **Acknowledge Fault** and the loss of
+  Home Assistant stop it as quickly. A movement that is replaced or not renewed slows down softly, and an obstacle or a fault turns the motors off at once.
 - **Desk Nudge Up** and **Desk Nudge Down** add up: five presses are 5 cm. During a movement to a height or a preset they change its target. To end a
   movement, use **Desk Stop**.
 - **Set Desk M1** to **M4** store the height of the resting desk. Right after a stop they wait until it rests, and during a movement they are refused.
@@ -131,7 +133,7 @@ standing_desk:
         args: [outcome.c_str(), is_refused]
 ```
 
-All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses each of them and has all metrics. For lambdas:
+All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses all but `stop_on_disconnect` and `on_fault` and has all metrics. For lambdas:
 
 | Method                                                     | Effect                                             |
 | ---------------------------------------------------------- | -------------------------------------------------- |

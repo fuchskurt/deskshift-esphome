@@ -222,6 +222,7 @@ void StandingDesk::loop() {
   if (this->waiting_presets_ != 0)
     this->store_waiting_(now);
   this->send_order_(now);
+  this->tell_outcomes_();
 }
 
 // Ask for all that is missing, and for the state as a sign of life.
@@ -280,7 +281,7 @@ void StandingDesk::forget_values_() {
   publish(this->fault_sensor_, "Unknown");
 }
 
-// Whether somebody who sees the state of the desk can stop it.
+// Whether a client that sees the state of the desk is connected.
 bool StandingDesk::has_client_() const {
 #ifdef USE_API
   return api::global_api_server != nullptr && api::global_api_server->is_connected(true);
@@ -292,7 +293,15 @@ bool StandingDesk::has_client_() const {
 uint32_t StandingDesk::interval_() const { return this->is_fast_ ? FAST_MS : this->stream_interval_; }
 
 void StandingDesk::report_(const std::string &outcome, bool is_refused) {
-  this->outcome_callback_.call(outcome, is_refused);
+  this->outcomes_.push_back({outcome, is_refused});
+}
+
+// An automation may start a movement, which must not happen within the queue of orders.
+void StandingDesk::tell_outcomes_() {
+  const std::vector<Result> outcomes = std::move(this->outcomes_);
+  this->outcomes_.clear();
+  for (const Result &result : outcomes)
+    this->outcome_callback_.call(result.outcome, result.is_refused);
 }
 
 void StandingDesk::refuse_(const char *reason) { this->report_(std::string("Refused: ") + reason, true); }
@@ -306,10 +315,10 @@ void StandingDesk::set_link_(Link link) {
     publish(this->connected_sensor_, link == Link::READY);
   // Nothing that was asked for before happens after a pause.
   if (link == Link::SILENT || link == Link::INCOMPATIBLE) {
+    if (!this->orders_.empty())
+      this->report_("No answer", true);
     this->orders_.clear();
     this->order_tries_ = 0;
-  }
-  if (link == Link::SILENT || link == Link::INCOMPATIBLE) {
     this->forget_values_();
     publish(this->status_sensor_, link == Link::SILENT ? "Disconnected" : "Incompatible");
   }
@@ -331,6 +340,7 @@ void StandingDesk::order_(RequestKind kind, const std::vector<uint8_t> &content,
   }
   if (this->orders_.size() >= ORDERS) {
     ESP_LOGW(TAG, "Request ignored: too many are waiting");
+    this->refuse_("too many requests");
     return;
   }
   this->orders_.push_back({kind, content, is_start, millis()});
@@ -718,6 +728,8 @@ void StandingDesk::set_height(float height_cm) {
 }
 
 void StandingDesk::set_position(float position) {
+  if (std::isnan(position) || !this->is_ready_("Movement") || !this->has_range_())
+    return;
   const float lowest = this->get_lowest();
   this->set_height(lowest + clamp(position, 0.0f, 1.0f) * (this->get_highest() - lowest));
 }
