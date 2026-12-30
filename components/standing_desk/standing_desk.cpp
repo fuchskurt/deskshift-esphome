@@ -1,267 +1,630 @@
 #include "standing_desk.h"
 
+#include <cstdio>
+
 #include "esphome/core/hal.h"
-#include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
 
 namespace esphome::standing_desk {
 
 static const char *const TAG = "standing_desk";
 
-static const uint8_t TX_HEADER = 0xF1;
-static const uint8_t RX_HEADER = 0xF2;
-static const uint8_t FRAME_FOOTER = 0x7E;
-static const size_t FRAME_OVERHEAD = 6;  // 2 header bytes + CMD + LEN + CHECKSUM + footer
-static const size_t MAX_FRAME_SIZE = 32;
+// The desk stops 500 ms after the last renewal.
+static const uint32_t RENEW_MS = 100;
+static const uint32_t STOP_RETRY_MS = 30;
+static const uint8_t STOP_TRIES = 20;
+static const uint32_t GREET_MS = 1000;
+static const uint32_t METRICS_MS = 60000;
+static const uint32_t SILENCE_MS = 3000;
+// The desk answers within a few milliseconds, and 0.1 s after a sleep.
+static const uint32_t ORDER_MS = 200;
+static const uint8_t ORDER_TRIES = 10;
+// A movement that has not begun by then does not begin any more.
+static const uint32_t START_MS = 500;
+// Orders that wait at the same time.
+static const size_t ORDERS = 16;
 
-// ESP -> desk
-static const uint8_t CMD_NUDGE_UP = 0x01;
-static const uint8_t CMD_NUDGE_DOWN = 0x02;
-static const uint8_t CMD_GET_HEIGHT = 0x07;  // the desk also reports the presets
-static const uint8_t CMD_GET_PHYSICAL_LIMITS = 0x0C;
-static const uint8_t CMD_SET_HEIGHT = 0x1B;  // payload: height in mm, big-endian
-static const uint8_t CMD_STOP = 0x2B;        // also wakes the controller
-static const uint8_t CMD_SAVE_PRESET[NUM_PRESETS] = {0x03, 0x04, 0x25, 0x26};
-static const uint8_t CMD_RECALL_PRESET[NUM_PRESETS] = {0x05, 0x06, 0x27, 0x28};
+// The desk sends milliamperes and millivolts.
+static const float MILLI = 0.001f;
 
-// Desk -> ESP
-static const uint8_t RX_CMD_HEIGHT = 0x01;           // payload: height in mm
-static const uint8_t RX_CMD_PHYSICAL_LIMITS = 0x07;  // payload: max mm, min mm
-static const uint8_t RX_CMD_PRESET_M1 = 0x25;        // 0x25-0x28 = M1-M4, payload: height in mm
+static const uint8_t DOWN = 0;
+static const uint8_t UP = 1;
+static const uint8_t FLAG_HOT = 1;
+static const uint8_t OUTCOME_RUNNING = 1;
+static const uint8_t OUTCOME_REFUSED = 0x10;
+static const uint8_t OUTCOME_WITHDRAWN = 0x20;
 
-// A controller that sent nothing for this long is asleep and swallows the
-// first command, so a stop command is sent first to wake it.
-static const uint32_t WAKE_AFTER_IDLE_MS = 4000;
-static const uint32_t WAKE_SETTLE_MS = 100;
-// The desk does not always report a final unchanged height after stopping.
-static const uint32_t STATUS_IDLE_TIMEOUT_MS = 1000;
-static const uint32_t BOOT_LIMITS_DELAY_MS = 500;
+static const char *activity_name(Activity activity) {
+  static const char *const NAMES[] = {"Sleeping",           "Idle",             "Lowering", "Raising",
+                                      "Backing off downward", "Backing off upward", "Homing"};
+  const auto code = static_cast<uint8_t>(activity);
+  return code < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[code] : "Unknown";
+}
 
-static float decode_cm(const uint8_t *data) { return encode_uint16(data[0], data[1]) / 10.0f; }
+static const char *fault_name(uint8_t code) {
+  static const char *const NAMES[] = {"None",
+                                      "Overcurrent of motor 1",
+                                      "Overcurrent of motor 2",
+                                      "Overcurrent of both motors",
+                                      "Leg 1 blocked",
+                                      "Leg 2 blocked",
+                                      "Leg 1 too fast",
+                                      "Leg 2 too fast",
+                                      "Leg 1 moves the wrong way",
+                                      "Leg 2 moves the wrong way",
+                                      "Position sensor of leg 1",
+                                      "Position sensor of leg 2",
+                                      "Position of leg 1 lost",
+                                      "Position of leg 2 lost",
+                                      "Desk crooked",
+                                      "Homing took too long",
+                                      "Converter",
+                                      "Flash",
+                                      "Processor too slow"};
+  return code < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[code] : "Unknown";
+}
 
-static bool valid_preset(uint8_t preset) {
+static const char *refusal_name(uint8_t code) {
+  static const char *const NAMES[] = {"",
+                                      "already there",
+                                      "fault, acknowledge it first",
+                                      "motors need a rest",
+                                      "locked",
+                                      "homing needed",
+                                      "sensors not ready",
+                                      "supply too low"};
+  return code < sizeof(NAMES) / sizeof(NAMES[0]) ? NAMES[code] : "unknown reason";
+}
+
+static std::string outcome_name(uint8_t code) {
+  static const char *const NAMES[] = {"None", "Running", "Arrived", "Stopped", "Expired", "Obstacle", "Failed"};
+  if (code < sizeof(NAMES) / sizeof(NAMES[0]))
+    return NAMES[code];
+  const std::string reason = refusal_name(code & 0x0F);
+  return ((code & 0xF0) == OUTCOME_REFUSED ? "Refused: " : "Stopped: ") + reason;
+}
+
+static float to_cm(uint16_t tenths) { return tenths == NO_HEIGHT ? NAN : tenths / 100.0f; }
+
+static uint16_t from_cm(float height_cm) {
+  if (std::isnan(height_cm))
+    return NO_HEIGHT;
+  return static_cast<uint16_t>(clamp(lroundf(height_cm * 100.0f), 0L, 0xFFFEL));
+}
+
+static std::vector<uint8_t> word(uint16_t value) {
+  return {static_cast<uint8_t>(value & 0xFF), static_cast<uint8_t>(value >> 8)};
+}
+
+static bool is_preset(uint8_t preset) {
   if (preset >= 1 && preset <= NUM_PRESETS)
     return true;
   ESP_LOGW(TAG, "Invalid preset %u", preset);
   return false;
 }
 
-static int offset_mm(number::Number *offset) {
-  if (offset == nullptr || !offset->has_state() || std::isnan(offset->state))
-    return 0;
-  return static_cast<int>(lroundf(offset->state));
+// NAN means that the value is not known.
+static void publish(number::Number *num, float value) {
+  if (num == nullptr)
+    return;
+  const bool is_same = num->state == value || (std::isnan(num->state) && std::isnan(value));
+  if (!num->has_state() || !is_same)
+    num->publish_state(value);
+}
+
+static void publish(sensor::Sensor *sens, float value) {
+  if (sens != nullptr)
+    sens->publish_state(value);
+}
+
+static void publish(text_sensor::TextSensor *sens, const std::string &value) {
+  if (sens != nullptr)
+    sens->publish_state(value);
+}
+
+static void publish(binary_sensor::BinarySensor *sens, bool value) {
+  if (sens != nullptr)
+    sens->publish_state(value);
 }
 
 void StandingDesk::setup() {
-  this->publish_status_("Initialising");
-  this->request_height();
-  this->set_timeout("boot_limits", BOOT_LIMITS_DELAY_MS, [this]() { this->request_physical_limits(); });
+  publish(this->status_sensor_, "Initialising");
+  // Template numbers begin with their lowest value.
+  for (auto *num : {this->height_number_, this->lowest_number_, this->highest_number_, this->speed_number_})
+    publish(num, NAN);
+  publish(this->connected_sensor_, false);
 }
 
 void StandingDesk::dump_config() {
-  ESP_LOGCONFIG(TAG, "Standing desk:");
-  LOG_TEXT_SENSOR("  ", "Status", this->status_sensor_);
-  LOG_SENSOR("  ", "Preset M1", this->preset_sensors_[0]);
-  LOG_SENSOR("  ", "Preset M2", this->preset_sensors_[1]);
-  LOG_SENSOR("  ", "Preset M3", this->preset_sensors_[2]);
-  LOG_SENSOR("  ", "Preset M4", this->preset_sensors_[3]);
+  ESP_LOGCONFIG(TAG,
+                "Standing desk:\n"
+                "  Protocol version: %u\n"
+                "  Stream interval: %u ms",
+                PROTOCOL_VERSION, static_cast<unsigned>(this->stream_interval_));
 }
 
 void StandingDesk::loop() {
   uint8_t byte;
+  Packet packet;
   while (this->available() && this->read_byte(&byte)) {
-    // Sync on the two header bytes.
-    if (this->rx_buffer_.size() < 2) {
-      if (byte == RX_HEADER) {
-        this->rx_buffer_.push_back(byte);
-      } else {
-        this->rx_buffer_.clear();
-      }
-      continue;
+    if (this->parser_.receive(byte, packet)) {
+      this->last_frame_ms_ = millis();
+      if (this->link_ == Link::SILENT)
+        this->set_link_(Link::GREETING);
+      this->handle_packet_(packet);
     }
-
-    this->rx_buffer_.push_back(byte);
-    if (this->rx_buffer_.size() < 4)
-      continue;
-
-    const size_t expected = FRAME_OVERHEAD + this->rx_buffer_[3];
-    if (expected > MAX_FRAME_SIZE) {
-      ESP_LOGW(TAG, "Implausible frame length %u, resyncing", this->rx_buffer_[3]);
-      this->rx_buffer_.clear();
-    } else if (this->rx_buffer_.size() == expected) {
-      this->handle_frame_();
-      this->rx_buffer_.clear();
-    }
-  }
-}
-
-void StandingDesk::handle_frame_() {
-  const auto &frame = this->rx_buffer_;
-  const uint8_t cmd = frame[2];
-  const uint8_t len = frame[3];
-  const uint8_t *payload = &frame[4];
-
-  if (frame.back() != FRAME_FOOTER) {
-    ESP_LOGW(TAG, "Frame 0x%02X missing footer, dropping", cmd);
-    return;
-  }
-
-  uint8_t checksum = 0;
-  for (size_t i = 2; i < frame.size() - 2; i++)
-    checksum += frame[i];
-  const uint8_t received = frame[frame.size() - 2];
-  if (checksum != received) {
-    ESP_LOGW(TAG, "Frame 0x%02X checksum mismatch (got 0x%02X, expected 0x%02X)", cmd, received, checksum);
-    return;
-  }
-
-  this->last_rx_ms_ = millis();
-
-  if (cmd == RX_CMD_HEIGHT && len >= 2) {
-    this->handle_height_(decode_cm(payload));
-  } else if (cmd >= RX_CMD_PRESET_M1 && cmd < RX_CMD_PRESET_M1 + NUM_PRESETS && len >= 2) {
-    sensor::Sensor *sens = this->preset_sensors_[cmd - RX_CMD_PRESET_M1];
-    if (sens != nullptr)
-      sens->publish_state(decode_cm(payload));
-  } else if (cmd == RX_CMD_PHYSICAL_LIMITS && len >= 4) {
-    const float max_cm = decode_cm(payload);
-    const float min_cm = decode_cm(payload + 2);
-    ESP_LOGI(TAG, "Physical height limits: %.1f-%.1f cm", min_cm, max_cm);
-    this->apply_limit_(this->min_height_number_, min_cm, "min");
-    this->apply_limit_(this->max_height_number_, max_cm, "max");
-  } else {
-    ESP_LOGD(TAG, "Unhandled frame 0x%02X, length %u", cmd, len);
-  }
-}
-
-void StandingDesk::handle_height_(float height_cm) {
-  if (this->height_number_ != nullptr)
-    this->height_number_->publish_state(height_cm);
-
-  const float delta = std::isnan(this->last_height_) ? 0.0f : height_cm - this->last_height_;
-  this->last_height_ = height_cm;
-
-  if (delta > 0.01f) {
-    this->publish_status_("Raising");
-  } else if (delta < -0.01f) {
-    this->publish_status_("Lowering");
-  } else {
-    this->publish_status_("Idle");
-    return;
-  }
-  this->set_timeout("status_idle", STATUS_IDLE_TIMEOUT_MS, [this]() { this->publish_status_("Idle"); });
-}
-
-void StandingDesk::publish_status_(const char *status) {
-  // All statuses are string literals, so pointer comparison detects changes.
-  if (this->status_sensor_ == nullptr || this->last_status_ == status)
-    return;
-  this->last_status_ = status;
-  this->status_sensor_->publish_state(status);
-}
-
-void StandingDesk::nudge_up() { this->send_frame_(CMD_NUDGE_UP); }
-void StandingDesk::nudge_down() { this->send_frame_(CMD_NUDGE_DOWN); }
-void StandingDesk::stop() { this->send_frame_(CMD_STOP); }
-void StandingDesk::request_height() { this->send_frame_(CMD_GET_HEIGHT); }
-void StandingDesk::request_physical_limits() { this->send_frame_(CMD_GET_PHYSICAL_LIMITS); }
-
-void StandingDesk::recall_preset(uint8_t preset) {
-  if (valid_preset(preset))
-    this->send_frame_(CMD_RECALL_PRESET[preset - 1]);
-}
-
-void StandingDesk::save_preset(uint8_t preset) {
-  if (!valid_preset(preset))
-    return;
-  this->send_frame_(CMD_SAVE_PRESET[preset - 1]);
-
-  // The desk does not report the new preset height on its own.
-  sensor::Sensor *sens = this->preset_sensors_[preset - 1];
-  if (sens != nullptr && this->height_number_ != nullptr && this->height_number_->has_state())
-    sens->publish_state(this->height_number_->state);
-}
-
-void StandingDesk::set_height(float height_cm) {
-  int height_mm = static_cast<int>(lroundf(height_cm * 10.0f));
-
-  // Some desks consistently stop short of the target; the offsets compensate
-  // depending on the direction of travel.
-  if (this->height_number_ != nullptr && this->height_number_->has_state() &&
-      !std::isnan(this->height_number_->state)) {
-    const float current_cm = this->height_number_->state;
-    if (height_cm > current_cm) {
-      height_mm += offset_mm(this->offset_up_number_);
-    } else if (height_cm < current_cm) {
-      height_mm -= offset_mm(this->offset_down_number_);
-    }
-  }
-  const uint16_t target_mm = clamp(height_mm, 0, 0xFFFF);
-
-  ESP_LOGD(TAG, "Moving to %.1f cm (sending %u mm)", height_cm, target_mm);
-  this->send_frame_(CMD_SET_HEIGHT, {static_cast<uint8_t>(target_mm >> 8), static_cast<uint8_t>(target_mm & 0xFF)});
-}
-
-void StandingDesk::apply_limit_(number::Number *num, float value_cm, const char *which) {
-  if (num == nullptr)
-    return;
-
-  const float lo = num->traits.get_min_value();
-  const float hi = num->traits.get_max_value();
-  const float clamped = clamp(value_cm, lo, hi);
-  if (clamped != value_cm) {
-    ESP_LOGW(TAG, "Desk %s limit %.1f cm outside configured range %.1f-%.1f cm, using %.1f cm", which, value_cm, lo,
-             hi, clamped);
-  }
-
-  if (num->has_state() && std::fabs(num->state - clamped) < 0.001f)
-    return;  // avoid needless flash writes
-
-  auto call = num->make_call();
-  call.set_value(clamped);
-  call.perform();
-}
-
-void StandingDesk::send_frame_(uint8_t cmd, const std::vector<uint8_t> &payload) {
-  std::vector<uint8_t> frame{TX_HEADER, TX_HEADER, cmd, static_cast<uint8_t>(payload.size())};
-  frame.insert(frame.end(), payload.begin(), payload.end());
-  uint8_t checksum = 0;
-  for (size_t i = 2; i < frame.size(); i++)
-    checksum += frame[i];
-  frame.push_back(checksum);
-  frame.push_back(FRAME_FOOTER);
-
-  if (cmd == CMD_STOP) {
-    // Stop wakes the controller by itself and must not be followed by a
-    // movement command that was still waiting for the wake-up.
-    this->cancel_timeout("wake");
-    this->pending_tx_.clear();
-    this->write_array(frame);
-    return;
-  }
-
-  if (!this->pending_tx_.empty()) {
-    this->pending_tx_.push_back(std::move(frame));  // wake-up in progress, keep order
-    return;
   }
 
   const uint32_t now = millis();
-  if (now - this->last_rx_ms_ < WAKE_AFTER_IDLE_MS) {
-    this->write_array(frame);
+  if (this->stops_left_ > 0 && now - this->last_stop_ms_ >= STOP_RETRY_MS)
+    this->send_stop_();
+  if (this->is_renewing_ && now - this->last_renewal_ms_ >= RENEW_MS) {
+    this->last_renewal_ms_ = now;
+    this->request_(RequestKind::RENEW, word(this->ticket_));
+  }
+  if (this->link_ != Link::SILENT && now - this->last_frame_ms_ >= SILENCE_MS) {
+    ESP_LOGW(TAG, "The desk does not answer");
+    this->forget_();
+    this->set_link_(Link::SILENT);
+  }
+  if (now - this->last_greeting_ms_ >= GREET_MS)
+    this->greet_(now);
+  this->send_order_(now);
+}
+
+// Ask for all that is missing, and for the state as a sign of life.
+void StandingDesk::greet_(uint32_t now) {
+  this->last_greeting_ms_ = now;
+  if (this->has_stream_ && now - this->last_diagnosis_ms_ >= 2 * this->stream_interval_ + SILENCE_MS)
+    this->has_stream_ = false;
+  if (!this->has_identity_)
+    this->request_(RequestKind::IDENTIFY);
+  this->request_(RequestKind::STATUS);
+  if (this->link_ == Link::SILENT)
+    return;
+  if (!this->has_settings_)
+    this->request_(RequestKind::SETTINGS);
+  if (!this->has_stream_)
+    this->stream_tag_ = this->request_(RequestKind::STREAM, word(static_cast<uint16_t>(this->stream_interval_)));
+  if (this->last_metrics_ms_ == 0 || now - this->last_metrics_ms_ >= METRICS_MS) {
+    this->request_(RequestKind::METRICS);
+    this->request_(RequestKind::SETTINGS);
+  }
+}
+
+// The desk has restarted or is away.
+void StandingDesk::forget_() {
+  this->has_identity_ = false;
+  this->has_settings_ = false;
+  this->is_range_known_ = false;
+  this->has_stream_ = false;
+  this->is_renewing_ = false;
+  this->drop_starts_();
+  this->last_metrics_ms_ = 0;
+  this->desk_time_ = 0;
+}
+
+void StandingDesk::set_link_(Link link) {
+  if (link == this->link_)
+    return;
+  const bool was_ready = this->link_ == Link::READY;
+  this->link_ = link;
+  if (was_ready || link == Link::READY)
+    publish(this->connected_sensor_, link == Link::READY);
+  // Nothing that was asked for before happens after a pause.
+  if (link == Link::SILENT || link == Link::INCOMPATIBLE) {
+    this->orders_.clear();
+    this->order_tries_ = 0;
+  }
+  if (link == Link::SILENT) {
+    publish(this->status_sensor_, "Disconnected");
+    this->last_activity_ = Activity::UNKNOWN;
+  }
+}
+
+// One request after the other, so that the desk takes them in their order.
+void StandingDesk::order_(RequestKind kind, const std::vector<uint8_t> &content, bool is_start) {
+  if (!this->is_ready_("Request"))
+    return;
+  // A newer value replaces one that still waits.
+  const bool is_preset = kind == RequestKind::STORE || kind == RequestKind::FORGET;
+  for (size_t i = this->order_tries_ > 0 ? 1 : 0; i < this->orders_.size(); i++) {
+    const Order &old = this->orders_[i];
+    const bool was_preset = old.kind == RequestKind::STORE || old.kind == RequestKind::FORGET;
+    if (is_preset ? was_preset && old.content[0] == content[0] : old.kind == kind) {
+      this->orders_.erase(this->orders_.begin() + i);
+      break;
+    }
+  }
+  if (this->orders_.size() >= ORDERS) {
+    ESP_LOGW(TAG, "Request ignored: too many are waiting");
     return;
   }
-
-  ESP_LOGD(TAG, "Desk idle, waking it before command 0x%02X", cmd);
-  this->send_frame_(CMD_STOP);
-  this->last_rx_ms_ = now;
-  this->pending_tx_.push_back(std::move(frame));
-  this->set_timeout("wake", WAKE_SETTLE_MS, [this]() { this->flush_pending_(); });
+  this->orders_.push_back({kind, content, is_start, millis()});
+  // Answers that have arrived are read first, in loop().
+  if (this->order_tries_ == 0)
+    this->send_order_(millis());
 }
 
-void StandingDesk::flush_pending_() {
-  for (const auto &frame : this->pending_tx_)
-    this->write_array(frame);
-  this->pending_tx_.clear();
+void StandingDesk::send_order_(uint32_t now) {
+  while (!this->orders_.empty()) {
+    const Order &order = this->orders_.front();
+    if (this->order_tries_ > 0 && now - this->last_order_ms_ < ORDER_MS)
+      return;
+    // A second start would begin the movement again, and a second restart
+    // would restart the desk twice.
+    const bool is_single = order.is_start || order.kind == RequestKind::RESTART;
+    const bool is_late = order.is_start && now - order.since_ms >= START_MS;
+    if (this->order_tries_ < (is_single ? 1 : ORDER_TRIES) && !is_late) {
+      this->order_tries_++;
+      this->last_order_ms_ = now;
+      this->order_tag_ = this->request_(order.kind, order.content);
+      return;
+    }
+    ESP_LOGW(TAG, "No answer to request 0x%02X", static_cast<unsigned>(order.kind));
+    this->orders_.pop_front();
+    this->order_tries_ = 0;
+  }
 }
+
+void StandingDesk::end_order_(uint8_t tag) {
+  if (this->orders_.empty() || this->order_tries_ == 0 || tag != this->order_tag_)
+    return;
+  // The desk tells its settings after each change, but that can get lost.
+  if (!this->orders_.front().is_start)
+    this->has_settings_ = false;
+  this->orders_.pop_front();
+  this->order_tries_ = 0;
+  this->send_order_(millis());
+}
+
+void StandingDesk::handle_packet_(const Packet &packet) {
+  const Reader reader(packet.content);
+  switch (static_cast<ReplyKind>(packet.kind)) {
+    case ReplyKind::DONE:
+      if (this->stops_left_ > 0 && packet.tag == this->stop_tag_)
+        this->stops_left_ = 0;
+      if (packet.tag == this->stream_tag_) {
+        this->has_stream_ = true;
+        this->last_diagnosis_ms_ = millis();
+      }
+      this->end_order_(packet.tag);
+      break;
+    case ReplyKind::INVALID:
+      if (!this->orders_.empty() && this->order_tries_ > 0 && packet.tag == this->order_tag_)
+        ESP_LOGW(TAG, "The desk rejected request 0x%02X", static_cast<unsigned>(this->orders_.front().kind));
+      this->end_order_(packet.tag);
+      break;
+    case ReplyKind::STARTED: {
+      Reader content = reader;
+      const uint16_t ticket = content.word();
+      // A stop after the start takes it back.
+      if (content.ok() && !this->orders_.empty() && this->orders_.front().is_start &&
+          this->order_tries_ > 0 && packet.tag == this->order_tag_) {
+        this->ticket_ = ticket;
+        this->is_renewing_ = true;
+        // The time runs since the start, so the first renewal is due now.
+        this->last_renewal_ms_ = millis() - RENEW_MS;
+        this->end_order_(packet.tag);
+      }
+      break;
+    }
+    case ReplyKind::IDENTITY:
+      // The desk sends it without a request after its start.
+      if (packet.tag == 0)
+        this->forget_();
+      this->handle_identity_(reader);
+      break;
+    case ReplyKind::STATUS:
+      this->handle_status_(reader);
+      break;
+    case ReplyKind::SETTINGS:
+      this->handle_settings_(reader);
+      break;
+    case ReplyKind::DIAGNOSIS:
+      this->handle_diagnosis_(reader);
+      break;
+    case ReplyKind::METRICS:
+      this->handle_metrics_(reader);
+      break;
+    default:
+      ESP_LOGD(TAG, "Unhandled message 0x%02X", packet.kind);
+      break;
+  }
+}
+
+void StandingDesk::handle_identity_(Reader reader) {
+  const uint8_t protocol = reader.byte();
+  const uint8_t major = reader.byte();
+  const uint8_t minor = reader.byte();
+  const uint8_t patch = reader.byte();
+  const float lowest = to_cm(reader.word());
+  const float highest = to_cm(reader.word());
+  const uint8_t reset = reader.byte();
+  if (!reader.ok())
+    return;
+  this->has_identity_ = true;
+  this->lowest_ = lowest;
+  this->highest_ = highest;
+  this->set_link_(protocol == PROTOCOL_VERSION ? Link::READY : Link::INCOMPATIBLE);
+  if (this->link_ == Link::INCOMPATIBLE)
+    ESP_LOGE(TAG, "The desk speaks protocol %u, this component %u", protocol, PROTOCOL_VERSION);
+  ESP_LOGI(TAG, "Desk firmware %u.%u.%u, %.1f-%.1f cm, reset flags 0x%02X", major, minor, patch, lowest, highest,
+           reset);
+  char version[12];
+  snprintf(version, sizeof(version), "%u.%u.%u", major, minor, patch);
+  publish(this->firmware_sensor_, version);
+  for (auto *num : {this->height_number_, this->lowest_number_, this->highest_number_}) {
+    if (num != nullptr) {
+      num->traits.set_min_value(lowest);
+      num->traits.set_max_value(highest);
+    }
+  }
+}
+
+void StandingDesk::handle_status_(Reader reader) {
+  const auto activity = static_cast<Activity>(reader.byte());
+  const uint8_t fault = reader.byte();
+  const uint8_t flags = reader.byte();
+  const uint16_t height = reader.word();
+  const uint16_t ticket = reader.word();
+  const uint8_t outcome = reader.byte();
+  if (!reader.ok())
+    return;
+
+  this->height_ = height;
+  publish(this->height_number_, to_cm(height));
+  if (this->homing_needed_sensor_ != nullptr)
+    this->homing_needed_sensor_->publish_state(height == NO_HEIGHT);
+  publish(this->hot_sensor_, (flags & FLAG_HOT) != 0);
+  if (activity != this->last_activity_) {
+    this->last_activity_ = activity;
+    publish(this->status_sensor_, activity_name(activity));
+  }
+  if (fault != this->last_fault_) {
+    const bool is_new = fault != 0;
+    this->last_fault_ = fault;
+    publish(this->fault_sensor_, fault_name(fault));
+    if (is_new) {
+      ESP_LOGE(TAG, "Fault: %s", fault_name(fault));
+      this->fault_callback_.call(fault_name(fault));
+    }
+  }
+  const int16_t result = outcome;
+  if (result != this->last_outcome_) {
+    this->last_outcome_ = result;
+    publish(this->outcome_sensor_, outcome_name(outcome));
+  }
+  if (this->is_renewing_ && ticket == this->ticket_ && outcome != OUTCOME_RUNNING) {
+    ESP_LOGD(TAG, "Movement %u ended: %s", ticket, outcome_name(outcome).c_str());
+    this->is_renewing_ = false;
+    this->request_(RequestKind::METRICS);
+  }
+}
+
+void StandingDesk::handle_settings_(Reader reader) {
+  const bool is_locked = reader.byte() != 0;
+  const uint8_t sensitivity = reader.byte();
+  const uint8_t speed = reader.byte();
+  const float lowest = to_cm(reader.word());
+  const float highest = to_cm(reader.word());
+  std::array<float, NUM_PRESETS> presets{};
+  for (auto &preset : presets)
+    preset = to_cm(reader.word());
+  if (!reader.ok())
+    return;
+  if (this->lock_switch_ != nullptr)
+    this->lock_switch_->publish_state(is_locked);
+  if (this->sensitivity_select_ != nullptr && sensitivity >= 1)
+    this->sensitivity_select_->publish_state(sensitivity - 1);
+  publish(this->speed_number_, speed);
+  this->has_settings_ = true;
+  bool is_changing = false;
+  for (const Order &order : this->orders_)
+    is_changing |= order.kind == RequestKind::SET_RANGE;
+  if (!is_changing)
+    this->range_ = {lowest, highest};
+  this->is_range_known_ = true;
+  publish(this->lowest_number_, std::isnan(lowest) ? this->lowest_ : lowest);
+  publish(this->highest_number_, std::isnan(highest) ? this->highest_ : highest);
+  for (size_t i = 0; i < NUM_PRESETS; i++)
+    publish(this->preset_sensors_[i], presets[i]);
+}
+
+void StandingDesk::publish_metric_(Metric metric, float value) {
+  sensor::Sensor *sens = this->metrics_[metric];
+  if (sens == nullptr)
+    return;
+  const float known = sens->has_state() ? sens->get_raw_state() : INFINITY;
+  if (known != value && !(std::isnan(known) && std::isnan(value)))
+    sens->publish_state(value);
+}
+
+void StandingDesk::handle_diagnosis_(Reader reader) {
+  const uint32_t time = reader.number();  // milliseconds since the start of the desk
+  std::array<int16_t, 4> movement{};
+  for (auto &value : movement)
+    value = reader.signed_word();
+  std::array<uint16_t, 9> levels{};
+  for (auto &value : levels)
+    value = reader.word();
+  if (!reader.ok())
+    return;
+
+  this->last_diagnosis_ms_ = millis();
+  if (time < this->desk_time_ && this->desk_time_ - time < 0x80000000)
+    this->forget_();
+  this->desk_time_ = time;
+  this->publish_metric_(POSITION_1, movement[0]);
+  this->publish_metric_(POSITION_2, movement[1]);
+  this->publish_metric_(SPEED_1, movement[2]);
+  this->publish_metric_(SPEED_2, movement[3]);
+  this->publish_metric_(DUTY_1, levels[0] / 40.0f);
+  this->publish_metric_(DUTY_2, levels[1] / 40.0f);
+  // The converter is off while the desk sleeps.
+  static const Metric READINGS[] = {CURRENT_1, CURRENT_2, PRESSURE_A, PRESSURE_B, SUPPLY};
+  static const float SCALES[] = {MILLI, MILLI, 1.0f, 1.0f, MILLI};
+  this->publish_metric_(TEMPERATURE, levels[6] == NO_VALUE ? NAN : static_cast<int16_t>(levels[7]) / 10.0f);
+  for (size_t i = 0; i < 5; i++)
+    this->publish_metric_(READINGS[i],
+                          levels[2 + i] == NO_VALUE ? NAN : levels[2 + i] * SCALES[i]);
+  this->publish_metric_(WORKED_RECENTLY, levels[8]);
+}
+
+void StandingDesk::handle_metrics_(Reader reader) {
+  const uint32_t uptime = reader.number();
+  const uint32_t movements = reader.number();
+  const uint32_t distance = reader.number();
+  const uint32_t worked = reader.number();
+  std::array<uint16_t, 8> values{};
+  for (auto &value : values)
+    value = reader.word();
+  const uint32_t frames = reader.number();
+  const uint16_t damaged = reader.word();
+  if (!reader.ok())
+    return;
+  this->last_metrics_ms_ = millis();
+  this->publish_metric_(UPTIME, uptime);
+  this->publish_metric_(MOVEMENTS, movements);
+  this->publish_metric_(DISTANCE, distance / 1000.0f);
+  this->publish_metric_(WORKED, worked);
+  this->publish_metric_(OBSTACLES, values[0]);
+  this->publish_metric_(FAULTS, values[1]);
+  this->publish_metric_(HOMINGS, values[2]);
+  this->publish_metric_(PEAK_CURRENT_1, values[3] * MILLI);
+  this->publish_metric_(PEAK_CURRENT_2, values[4] * MILLI);
+  if (values[5] != 0xFFFF)
+    this->publish_metric_(LOWEST_SUPPLY, values[5] * MILLI);
+  this->publish_metric_(HIGHEST_TEMPERATURE, static_cast<int16_t>(values[6]) / 10.0f);
+  this->publish_metric_(CROOKED, values[7]);
+  this->publish_metric_(FRAMES, frames);
+  this->publish_metric_(DAMAGED_FRAMES, damaged + this->parser_.damaged());
+}
+
+uint8_t StandingDesk::request_(RequestKind kind, const std::vector<uint8_t> &content) {
+  // The desk uses 0 for messages that nobody has asked for.
+  this->tag_ = this->tag_ == 255 ? 1 : this->tag_ + 1;
+  this->write_array(encode_frame({static_cast<uint8_t>(kind), this->tag_, content}));
+  return this->tag_;
+}
+
+bool StandingDesk::is_ready_(const char *what) const {
+  if (this->link_ == Link::READY)
+    return true;
+  ESP_LOGW(TAG, "%s ignored: no compatible desk connected", what);
+  return false;
+}
+
+void StandingDesk::start_(RequestKind kind, const std::vector<uint8_t> &content) {
+  if (!this->is_ready_("Movement"))
+    return;
+  this->is_renewing_ = false;
+  // A stop that is still repeated would end the new movement.
+  this->stops_left_ = 0;
+  this->drop_starts_();
+  this->order_(kind, content, true);
+}
+
+// Forget the movements that have no ticket yet.
+void StandingDesk::drop_starts_() {
+  for (auto order = this->orders_.begin(); order != this->orders_.end();) {
+    if (!order->is_start) {
+      ++order;
+      continue;
+    }
+    if (order == this->orders_.begin())
+      this->order_tries_ = 0;
+    order = this->orders_.erase(order);
+  }
+}
+
+void StandingDesk::home() { this->start_(RequestKind::HOME); }
+void StandingDesk::move_up() { this->start_(RequestKind::TOWARD, {UP}); }
+void StandingDesk::move_down() { this->start_(RequestKind::TOWARD, {DOWN}); }
+
+void StandingDesk::set_height(float height_cm) {
+  if (!std::isnan(height_cm))
+    this->start_(RequestKind::GO, word(from_cm(height_cm)));
+}
+
+void StandingDesk::move_by(float way_cm) {
+  if (!std::isnan(way_cm))
+    this->start_(RequestKind::SHIFT,
+                 word(static_cast<uint16_t>(static_cast<int16_t>(clamp(lroundf(way_cm * 100.0f), -32768L, 32767L)))));
+}
+
+void StandingDesk::recall_preset(uint8_t preset) {
+  if (is_preset(preset))
+    this->start_(RequestKind::RECALL, {static_cast<uint8_t>(preset - 1)});
+}
+
+void StandingDesk::send_stop_() {
+  this->last_stop_ms_ = millis();
+  this->stops_left_--;
+  this->stop_tag_ = this->request_(RequestKind::STOP);
+}
+
+void StandingDesk::stop() {
+  // Without renewals the desk stops, even if no stop arrives.
+  this->is_renewing_ = false;
+  this->drop_starts_();
+  this->stops_left_ = STOP_TRIES;
+  this->send_stop_();
+}
+
+void StandingDesk::acknowledge() {
+  this->is_renewing_ = false;
+  this->drop_starts_();
+  this->order_(RequestKind::ACKNOWLEDGE);
+}
+
+void StandingDesk::save_preset(uint8_t preset) { this->save_preset(preset, NAN); }
+
+void StandingDesk::save_preset(uint8_t preset, float height_cm) {
+  if (!is_preset(preset))
+    return;
+  std::vector<uint8_t> content = word(from_cm(height_cm));
+  content.insert(content.begin(), preset - 1);
+  this->order_(RequestKind::STORE, content);
+}
+
+void StandingDesk::clear_preset(uint8_t preset) {
+  if (is_preset(preset))
+    this->order_(RequestKind::FORGET, {static_cast<uint8_t>(preset - 1)});
+}
+
+void StandingDesk::set_lowest(float height_cm) {
+  if (this->has_range_())
+    this->set_range(height_cm, this->range_[1]);
+}
+
+void StandingDesk::set_highest(float height_cm) {
+  if (this->has_range_())
+    this->set_range(this->range_[0], height_cm);
+}
+
+// Whether the other limit is known, which goes to the desk with a new one.
+bool StandingDesk::has_range_() const {
+  if (this->is_range_known_)
+    return true;
+  ESP_LOGW(TAG, "Limit ignored: the desk has not told its settings yet");
+  return false;
+}
+
+void StandingDesk::set_range(float lowest_cm, float highest_cm) {
+  this->range_ = {lowest_cm, highest_cm};
+  std::vector<uint8_t> content = word(from_cm(lowest_cm));
+  const std::vector<uint8_t> highest = word(from_cm(highest_cm));
+  content.insert(content.end(), highest.begin(), highest.end());
+  this->order_(RequestKind::SET_RANGE, content);
+}
+
+void StandingDesk::clear_range() { this->set_range(NAN, NAN); }
+void StandingDesk::set_locked(bool is_locked) { this->order_(RequestKind::LOCK, {static_cast<uint8_t>(is_locked)}); }
+void StandingDesk::set_sensitivity(Sensitivity sensitivity) {
+  this->order_(RequestKind::SET_SENSITIVITY, {static_cast<uint8_t>(sensitivity)});
+}
+void StandingDesk::set_speed(uint8_t percent) { this->order_(RequestKind::SET_SPEED, {percent}); }
+void StandingDesk::restart_desk() { this->order_(RequestKind::RESTART); }
 
 }  // namespace esphome::standing_desk

@@ -1,6 +1,4 @@
 substitutions:
-  repo_url: https://codeberg.org/kurtfuchs/standing-desk-esphome.git
-  repo_ref: main
   desk_min_height: "62"
   desk_max_height: "126"
 
@@ -8,201 +6,577 @@ esphome:
   name: ${name}
   friendly_name: ${friendly_name}
 
-time:
-  - platform: homeassistant
-    id: ha_time
-
 external_components:
-  - source:
-      type: git
-      url: ${repo_url}
-      ref: ${repo_ref}
-    refresh: 0s
+  - source: components
     components: [standing_desk]
 
 uart:
   - id: uart_bus
     tx_pin: ${tx_pin}
     rx_pin: ${rx_pin}
-    baud_rate: 9600
+    baud_rate: 500000
+    rx_buffer_size: 1024
 
 standing_desk:
   id: desk_ctrl
   uart_id: uart_bus
-  height_number: number_deskHeight
-  status_sensor: sensor_desk_status
-  min_height_number: number_deskMinHeight
-  max_height_number: number_deskMaxHeight
-  m1_sensor: sensor_deskm1
-  m2_sensor: sensor_deskm2
-  m3_sensor: sensor_deskm3
-  m4_sensor: sensor_deskm4
+  stream_interval: 1s
+  height_number: desk_height
+  lowest_number: desk_lowest
+  highest_number: desk_highest
+  speed_number: desk_speed
+  status_sensor: desk_status
+  outcome_sensor: desk_outcome
+  fault_sensor: desk_fault
+  firmware_sensor: desk_firmware
+  connected_sensor: desk_connected
+  homing_needed_sensor: desk_homing_needed
+  hot_sensor: desk_hot
+  lock_switch: desk_lock
+  sensitivity_select: desk_sensitivity
+  m1_sensor: desk_m1_height
+  m2_sensor: desk_m2_height
+  m3_sensor: desk_m3_height
+  m4_sensor: desk_m4_height
+  metrics:
+    current_1: desk_current_1
+    current_2: desk_current_2
+    duty_1: desk_duty_1
+    duty_2: desk_duty_2
+    speed_1: desk_speed_1
+    speed_2: desk_speed_2
+    position_1: desk_position_1
+    position_2: desk_position_2
+    pressure_a: desk_pressure_a
+    pressure_b: desk_pressure_b
+    supply: desk_supply
+    temperature: desk_temperature
+    worked_recently: desk_worked_recently
+    uptime: desk_uptime
+    movements: desk_movements
+    distance: desk_distance
+    worked: desk_worked
+    obstacles: desk_obstacles
+    faults: desk_faults
+    homings: desk_homings
+    peak_current_1: desk_peak_current_1
+    peak_current_2: desk_peak_current_2
+    lowest_supply: desk_lowest_supply
+    highest_temperature: desk_highest_temperature
+    crooked: desk_crooked
+    frames: desk_frames
+    damaged_frames: desk_damaged_frames
 
-sensor:
+binary_sensor:
   - platform: template
-    name: "Desk M1 Height"
-    id: "sensor_deskm1"
-    unit_of_measurement: "cm"
-    accuracy_decimals: 1
-    icon: mdi:numeric-1-circle-outline
+    name: "Desk Connected"
+    id: desk_connected
+    device_class: connectivity
+    entity_category: diagnostic
 
   - platform: template
-    name: "Desk M2 Height"
-    id: "sensor_deskm2"
-    unit_of_measurement: "cm"
-    accuracy_decimals: 1
-    icon: mdi:numeric-2-circle-outline
+    name: "Desk Needs Reference"
+    id: desk_homing_needed
+    icon: mdi:home-alert-outline
 
   - platform: template
-    name: "Desk M3 Height"
-    id: "sensor_deskm3"
-    unit_of_measurement: "cm"
-    accuracy_decimals: 1
-    icon: mdi:numeric-3-circle-outline
-
-  - platform: template
-    name: "Desk M4 Height"
-    id: "sensor_deskm4"
-    unit_of_measurement: "cm"
-    accuracy_decimals: 1
-    icon: mdi:numeric-4-circle-outline
+    name: "Desk Needs Rest"
+    id: desk_hot
+    device_class: heat
 
 text_sensor:
   - platform: template
     name: "Desk Status"
-    id: "sensor_desk_status"
-    icon: mdi:help-network-outline
+    id: desk_status
+    icon: mdi:desk
+
+  - platform: template
+    name: "Desk Last Movement"
+    id: desk_outcome
+    icon: mdi:flag-checkered
+
+  - platform: template
+    name: "Desk Fault"
+    id: desk_fault
+    icon: mdi:alert-circle-outline
+
+  - platform: template
+    name: "Desk Firmware"
+    id: desk_firmware
+    icon: mdi:chip
+    entity_category: diagnostic
+
+switch:
+  - platform: template
+    name: "Desk Lock"
+    id: desk_lock
+    icon: mdi:lock-outline
+    restore_mode: DISABLED
+    turn_on_action:
+      - lambda: id(desk_ctrl)->set_locked(true);
+    turn_off_action:
+      - lambda: id(desk_ctrl)->set_locked(false);
+
+select:
+  - platform: template
+    name: "Obstacle Sensitivity"
+    id: desk_sensitivity
+    icon: mdi:shield-half-full
+    entity_category: config
+    options: ["Low", "Medium", "High"]
+    set_action:
+      - lambda: |-
+          using esphome::standing_desk::Sensitivity;
+          id(desk_ctrl)->set_sensitivity(x == "Low" ? Sensitivity::LOW : x == "Medium" ? Sensitivity::MEDIUM : Sensitivity::HIGH);
+
+number:
+  - platform: template
+    name: "Desk Height"
+    id: desk_height
+    min_value: ${desk_min_height}
+    max_value: ${desk_max_height}
+    step: 0.1
+    unit_of_measurement: "cm"
+    mode: slider
+    icon: mdi:desk
+    set_action:
+      - lambda: id(desk_ctrl)->set_height(x);
+
+  - platform: template
+    name: "Lowest Height"
+    id: desk_lowest
+    min_value: ${desk_min_height}
+    max_value: ${desk_max_height}
+    step: 0.1
+    unit_of_measurement: "cm"
+    mode: box
+    icon: mdi:arrow-collapse-down
+    entity_category: config
+    set_action:
+      - lambda: id(desk_ctrl)->set_lowest(x);
+
+  - platform: template
+    name: "Highest Height"
+    id: desk_highest
+    min_value: ${desk_min_height}
+    max_value: ${desk_max_height}
+    step: 0.1
+    unit_of_measurement: "cm"
+    mode: box
+    icon: mdi:arrow-collapse-up
+    entity_category: config
+    set_action:
+      - lambda: id(desk_ctrl)->set_highest(x);
+
+  - platform: template
+    name: "Highest Speed"
+    id: desk_speed
+    min_value: 50
+    max_value: 100
+    step: 5
+    unit_of_measurement: "%"
+    mode: slider
+    icon: mdi:speedometer
+    entity_category: config
+    set_action:
+      - lambda: id(desk_ctrl)->set_speed(static_cast<uint8_t>(x));
 
 button:
   - platform: template
-    name: "Desk Nudge Up"
-    id: "button_nudgedeskup"
+    name: "Desk Stop"
+    icon: mdi:stop-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->stop();
+
+  - platform: template
+    name: "Desk Up"
     icon: mdi:arrow-up-bold-circle-outline
     on_press:
-      - lambda: id(desk_ctrl)->nudge_up();
+      - lambda: id(desk_ctrl)->move_up();
+
+  - platform: template
+    name: "Desk Down"
+    icon: mdi:arrow-down-bold-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->move_down();
+
+  - platform: template
+    name: "Desk Nudge Up"
+    icon: mdi:arrow-up-thin-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->move_by(1.0f);
 
   - platform: template
     name: "Desk Nudge Down"
-    id: "button_nudgedeskdown"
-    icon: mdi:arrow-down-bold-circle-outline
+    icon: mdi:arrow-down-thin-circle-outline
     on_press:
-      - lambda: id(desk_ctrl)->nudge_down();
+      - lambda: id(desk_ctrl)->move_by(-1.0f);
+
+  - platform: template
+    name: "Find Reference"
+    icon: mdi:home-import-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->home();
+
+  - platform: template
+    name: "Acknowledge Fault"
+    icon: mdi:alert-remove-outline
+    on_press:
+      - lambda: id(desk_ctrl)->acknowledge();
+
+  - platform: template
+    name: "Restart Desk"
+    icon: mdi:restart
+    entity_category: diagnostic
+    on_press:
+      - lambda: id(desk_ctrl)->restart_desk();
+
+  - platform: restart
+    name: "ESP32 Restart"
+    entity_category: diagnostic
+    device_class: restart
 
   - platform: template
     name: "Desk M1"
-    id: "button_desk_m1"
     icon: mdi:numeric-1-circle-outline
     on_press:
       - lambda: id(desk_ctrl)->recall_preset(1);
 
   - platform: template
-    name: "Desk M2"
-    id: "button_desk_m2"
-    icon: mdi:numeric-2-circle-outline
-    on_press:
-      - lambda: id(desk_ctrl)->recall_preset(2);
-
-  - platform: template
-    name: "Desk M3"
-    id: "button_desk_m3"
-    icon: mdi:numeric-3-circle-outline
-    on_press:
-      - lambda: id(desk_ctrl)->recall_preset(3);
-
-  - platform: template
-    name: "Desk M4"
-    id: "button_desk_m4"
-    icon: mdi:numeric-4-circle-outline
-    on_press:
-      - lambda: id(desk_ctrl)->recall_preset(4);
-
-  - platform: template
     name: "Set Desk M1"
-    id: "button_desk_set_m1"
     icon: mdi:numeric-1-circle-outline
     entity_category: config
     on_press:
       - lambda: id(desk_ctrl)->save_preset(1);
 
   - platform: template
+    name: "Clear Desk M1"
+    icon: mdi:numeric-1-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->clear_preset(1);
+
+  - platform: template
+    name: "Desk M2"
+    icon: mdi:numeric-2-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->recall_preset(2);
+
+  - platform: template
     name: "Set Desk M2"
-    id: "button_desk_set_m2"
     icon: mdi:numeric-2-circle-outline
     entity_category: config
     on_press:
       - lambda: id(desk_ctrl)->save_preset(2);
 
   - platform: template
+    name: "Clear Desk M2"
+    icon: mdi:numeric-2-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->clear_preset(2);
+
+  - platform: template
+    name: "Desk M3"
+    icon: mdi:numeric-3-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->recall_preset(3);
+
+  - platform: template
     name: "Set Desk M3"
-    id: "button_desk_set_m3"
     icon: mdi:numeric-3-circle-outline
     entity_category: config
     on_press:
       - lambda: id(desk_ctrl)->save_preset(3);
 
   - platform: template
+    name: "Clear Desk M3"
+    icon: mdi:numeric-3-circle-outline
+    entity_category: config
+    on_press:
+      - lambda: id(desk_ctrl)->clear_preset(3);
+
+  - platform: template
+    name: "Desk M4"
+    icon: mdi:numeric-4-circle-outline
+    on_press:
+      - lambda: id(desk_ctrl)->recall_preset(4);
+
+  - platform: template
     name: "Set Desk M4"
-    id: "button_desk_set_m4"
     icon: mdi:numeric-4-circle-outline
     entity_category: config
     on_press:
       - lambda: id(desk_ctrl)->save_preset(4);
 
   - platform: template
-    name: "Desk Stop"
-    id: "button_desk_stop"
-    icon: mdi:stop-circle-outline
+    name: "Clear Desk M4"
+    icon: mdi:numeric-4-circle-outline
+    entity_category: config
     on_press:
-      - lambda: id(desk_ctrl)->stop();
+      - lambda: id(desk_ctrl)->clear_preset(4);
 
-  - platform: restart
-    name: "ESP32 Restart"
-    id: "button_reboot"
+sensor:
+  - platform: template
+    name: "Desk M1 Height"
+    id: desk_m1_height
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-1-circle-outline
+
+  - platform: template
+    name: "Desk M2 Height"
+    id: desk_m2_height
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-2-circle-outline
+
+  - platform: template
+    name: "Desk M3 Height"
+    id: desk_m3_height
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-3-circle-outline
+
+  - platform: template
+    name: "Desk M4 Height"
+    id: desk_m4_height
+    unit_of_measurement: "cm"
+    accuracy_decimals: 1
+    icon: mdi:numeric-4-circle-outline
+
+  - platform: template
+    name: "Motor 1 Current"
+    id: desk_current_1
+    accuracy_decimals: 2
+    unit_of_measurement: "A"
+    device_class: current
     entity_category: diagnostic
-    device_class: restart
-
-number:
-  - platform: template
-    name: "Desk Height"
-    id: "number_deskHeight"
-    min_value: ${desk_min_height}
-    max_value: ${desk_max_height}
-    step: 0.1
-    unit_of_measurement: "cm"
-    mode: slider
-    set_action:
-      - lambda: id(desk_ctrl)->set_height(x);
+    state_class: measurement
 
   - platform: template
-    name: "Min Height"
-    id: "number_deskMinHeight"
-    unit_of_measurement: "cm"
-    min_value: ${desk_min_height}
-    max_value: ${desk_max_height}
-    step: 0.01
-    initial_value: ${desk_min_height}
-    mode: box
-    update_interval: never
-    optimistic: true
-    restore_value: true
-    icon: "mdi:desk"
-    entity_category: config
-    on_value:
-      - lambda: id(number_deskHeight)->traits.set_min_value(x);
+    name: "Motor 2 Current"
+    id: desk_current_2
+    accuracy_decimals: 2
+    unit_of_measurement: "A"
+    device_class: current
+    entity_category: diagnostic
+    state_class: measurement
 
   - platform: template
-    name: "Max Height"
-    id: "number_deskMaxHeight"
-    unit_of_measurement: "cm"
-    min_value: ${desk_min_height}
-    max_value: ${desk_max_height}
-    step: 0.01
-    initial_value: ${desk_max_height}
-    mode: box
-    update_interval: never
-    optimistic: true
-    restore_value: true
-    icon: "mdi:desk"
-    entity_category: config
-    on_value:
-      - lambda: id(number_deskHeight)->traits.set_max_value(x);
+    name: "Motor 1 Duty"
+    id: desk_duty_1
+    accuracy_decimals: 1
+    icon: mdi:gauge
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "%"
+
+  - platform: template
+    name: "Motor 2 Duty"
+    id: desk_duty_2
+    accuracy_decimals: 1
+    icon: mdi:gauge
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "%"
+
+  - platform: template
+    name: "Leg 1 Speed"
+    id: desk_speed_1
+    accuracy_decimals: 0
+    icon: mdi:speedometer
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "steps/s"
+
+  - platform: template
+    name: "Leg 2 Speed"
+    id: desk_speed_2
+    accuracy_decimals: 0
+    icon: mdi:speedometer
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "steps/s"
+
+  - platform: template
+    name: "Leg 1 Position"
+    id: desk_position_1
+    accuracy_decimals: 0
+    icon: mdi:arrow-expand-vertical
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "steps"
+
+  - platform: template
+    name: "Leg 2 Position"
+    id: desk_position_2
+    accuracy_decimals: 0
+    icon: mdi:arrow-expand-vertical
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "steps"
+
+  - platform: template
+    name: "Obstacle Sensor A"
+    id: desk_pressure_a
+    accuracy_decimals: 0
+    icon: mdi:arrow-collapse-vertical
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Obstacle Sensor B"
+    id: desk_pressure_b
+    accuracy_decimals: 0
+    icon: mdi:arrow-collapse-vertical
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Supply Voltage"
+    id: desk_supply
+    accuracy_decimals: 1
+    unit_of_measurement: "V"
+    device_class: voltage
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Controller Temperature"
+    id: desk_temperature
+    accuracy_decimals: 0
+    unit_of_measurement: "°C"
+    device_class: temperature
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Motor Time in 20 min"
+    id: desk_worked_recently
+    accuracy_decimals: 0
+    icon: mdi:timer-outline
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "s"
+
+  - platform: template
+    name: "Desk Uptime"
+    id: desk_uptime
+    accuracy_decimals: 0
+    icon: mdi:clock-start
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "s"
+
+  - platform: template
+    name: "Movements"
+    id: desk_movements
+    accuracy_decimals: 0
+    icon: mdi:counter
+    entity_category: diagnostic
+    state_class: total_increasing
+
+  - platform: template
+    name: "Distance"
+    id: desk_distance
+    accuracy_decimals: 2
+    icon: mdi:map-marker-distance
+    entity_category: diagnostic
+    state_class: total_increasing
+    unit_of_measurement: "m"
+
+  - platform: template
+    name: "Motor Time"
+    id: desk_worked
+    accuracy_decimals: 0
+    icon: mdi:timer-sand
+    entity_category: diagnostic
+    state_class: total_increasing
+    unit_of_measurement: "s"
+
+  - platform: template
+    name: "Obstacles"
+    id: desk_obstacles
+    accuracy_decimals: 0
+    icon: mdi:alert-octagon-outline
+    entity_category: diagnostic
+    state_class: total_increasing
+
+  - platform: template
+    name: "Faults"
+    id: desk_faults
+    accuracy_decimals: 0
+    icon: mdi:alert-circle-outline
+    entity_category: diagnostic
+    state_class: total_increasing
+
+  - platform: template
+    name: "Reference Runs"
+    id: desk_homings
+    accuracy_decimals: 0
+    icon: mdi:home-outline
+    entity_category: diagnostic
+    state_class: total_increasing
+
+  - platform: template
+    name: "Motor 1 Highest Current"
+    id: desk_peak_current_1
+    accuracy_decimals: 2
+    unit_of_measurement: "A"
+    device_class: current
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Motor 2 Highest Current"
+    id: desk_peak_current_2
+    accuracy_decimals: 2
+    unit_of_measurement: "A"
+    device_class: current
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Lowest Supply Voltage"
+    id: desk_lowest_supply
+    accuracy_decimals: 1
+    unit_of_measurement: "V"
+    device_class: voltage
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Controller Highest Temperature"
+    id: desk_highest_temperature
+    accuracy_decimals: 0
+    unit_of_measurement: "°C"
+    device_class: temperature
+    entity_category: diagnostic
+    state_class: measurement
+
+  - platform: template
+    name: "Largest Leg Distance"
+    id: desk_crooked
+    accuracy_decimals: 0
+    icon: mdi:arrow-expand-horizontal
+    entity_category: diagnostic
+    state_class: measurement
+    unit_of_measurement: "steps"
+
+  - platform: template
+    name: "Valid Frames"
+    id: desk_frames
+    accuracy_decimals: 0
+    icon: mdi:lan-check
+    entity_category: diagnostic
+    state_class: total_increasing
+
+  - platform: template
+    name: "Damaged Frames"
+    id: desk_damaged_frames
+    accuracy_decimals: 0
+    icon: mdi:lan-disconnect
+    entity_category: diagnostic
+    state_class: total_increasing

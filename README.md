@@ -1,35 +1,22 @@
-# standing-desk-esphome
+# DeskShift for ESPHome
 
-An [ESPHome](https://esphome.io) external component that controls a motorised
-standing desk over the UART of its control box and exposes it to Home
-Assistant: height, memory presets M1-M4, nudge/stop and movement status.
+An [ESPHome](https://esphome.io) component that controls a desk with the DeskShift firmware and shows it in Home Assistant. It does not work with
+the original firmware of the desk.
 
 ## Hardware
 
-Connect an ESP32 to the desk controller's serial port (9600 8N1):
+| Desk          | ESP32                         |
+| ------------- | ----------------------------- |
+| PB6, TX       | `rx_pin`, for example `GPIO16` |
+| PB7, RX       | `tx_pin`, for example `GPIO17` |
+| GND           | GND                           |
 
-| Desk controller | ESP side                         |
-| --------------- | -------------------------------- |
-| TX              | ESP RX (`rx_pin`, e.g. `GPIO16`) |
-| RX              | ESP TX (`tx_pin`, e.g. `GPIO17`) |
-| GND             | GND                              |
-
-Check the logic level of your controller before wiring; the ESP32 is not 5 V
-tolerant.
+The port has 500000 baud. PB6 is open drain: check that the resistor on the board pulls it to 3.3 V, because the ESP32 does not withstand 5 V.
 
 ## Usage
 
-Copy `standing-desk.yaml` into your ESPHome config, adjust the substitutions,
-the `esp32:` block and the network blocks, then flash:
-
-```bash
-esphome run standing-desk.yaml
-```
-
-It pulls in `standing-desk-controller.yaml` (entities and logic) and the
-`standing_desk` component from this repo as a remote package.
-
-`secrets.yaml` needs these keys:
+Copy `standing-desk.yaml`, which loads the rest from this repository, adjust the pins, the block `esp32:` and the network blocks, and write `secrets.yaml`
+next to it:
 
 ```yaml
 wifi_ssid: "your-network"
@@ -38,74 +25,83 @@ standing_desk_enc_key: "base64-api-key"
 standing_desk_ota_password: "your-ota-pass"
 ```
 
-### Substitutions
+```sh
+esphome run standing-desk.yaml
+```
 
-| Name                                  | Default                | Purpose                                     |
-| ------------------------------------- | ---------------------- | ------------------------------------------- |
-| `name`, `friendly_name`               | -                      | device name                                 |
-| `tx_pin`, `rx_pin`                    | -                      | UART pins                                   |
-| `desk_min_height`, `desk_max_height`  | `62`, `126`            | range of the height controls in cm          |
-| `repo_url`, `repo_ref`                | this repo, `main`      | source of the `standing_desk` component     |
+To use a local copy of this folder instead, replace the package:
 
-## Entities
+```yaml
+packages:
+  standing_desk: !include standing-desk-controller.yaml
+```
 
-| Entity                     | Type        | Notes                                                       |
-| -------------------------- | ----------- | ----------------------------------------------------------- |
-| Desk Height                | number      | current height; setting it moves the desk                   |
-| Desk Status                | text_sensor | Initialising / Idle / Raising / Lowering                    |
-| Desk M1-M4                 | button      | move to preset                                              |
-| Desk M1-M4 Height          | sensor      | stored preset heights                                       |
-| Desk Nudge Up / Down, Stop | button      |                                                             |
-| Set Desk M1-M4             | button      | store the current height as preset (config)                 |
-| Min Height / Max Height    | number      | limits of Desk Height, read from the desk at boot (config)  |
-| ESP32 Restart              | button      | diagnostic                                                  |
+## Find the reference
 
-## Component configuration
+After the first installation, and after the faults that spoil the position, the desk does not know its height: "Desk Needs Reference" is on, and
+the height has no value. Clear the space below the desk and press **Find Reference**. The desk lifts 1 cm, sinks to its lower end and lifts to the
+lowest height. **Desk Stop** ends the search at any time.
+
+## Behaviour
+
+- A movement goes on while the ESP32 renews it, every 0.1 s. If it fails or its cable is pulled, the desk stops after half a second.
+- **Desk Stop** is repeated until the desk confirms it.
+- A movement that could not begin within 0.5 s is dropped, also when the desk was away. Settings are only taken while it is connected.
+- A fault keeps the desk at rest until **Acknowledge Fault**. The trigger `on_fault` has its name in `fault`.
+- "Desk Last Movement" tells why a movement ended or did not start.
+
+## Heights
+
+"Lowest Height" and "Highest Height" limit all movements but the search for the reference. The desk stores them, and accepts only values within its travel. A movement to a height
+beyond them goes to the limit.
+
+## Stop button
+
+A push button between a free pin and GND stops the desk without Wi-Fi and Home Assistant. Add it to `standing-desk.yaml`:
+
+```yaml
+binary_sensor:
+  - platform: gpio
+    name: "Desk Stop Button"
+    pin:
+      number: GPIO18
+      mode: INPUT_PULLUP
+      inverted: true
+    on_press:
+      - lambda: id(desk_ctrl)->stop();
+```
+
+## Component
 
 ```yaml
 standing_desk:
+  id: desk_ctrl
   uart_id: uart_bus
-  height_number: number_deskHeight     # required
-  status_sensor: sensor_desk_status
-  min_height_number: number_deskMinHeight
-  max_height_number: number_deskMaxHeight
-  offset_up_number: ...                # mm added when moving up
-  offset_down_number: ...              # mm subtracted when moving down
-  m1_sensor: sensor_deskm1             # m1_sensor ... m4_sensor
+  stream_interval: 1s       # measurements, 50ms to 60s
+  height_number: desk_height
+  metrics:
+    current_1: desk_current_1
+  on_fault:
+    - logger.log:
+        format: "Desk: %s"
+        args: [fault.c_str()]
 ```
 
-All keys except `height_number` are optional. The offsets compensate desks
-that consistently stop short of the requested height.
+All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses each of them and has all metrics. For lambdas:
 
-The controller is woken with a stop command before any other command if it has
-been silent for 4 s, since a sleeping controller ignores the first command it
-receives.
+| Method                                                     | Effect                                             |
+| ---------------------------------------------------------- | -------------------------------------------------- |
+| `set_height(cm)`, `move_by(cm)`, `move_up()`, `move_down()` | Movement to a height, by a way or to an end        |
+| `recall_preset(1..4)`, `home()`                            | Movement to a preset, search for the reference     |
+| `stop()`, `acknowledge()`                                  | Stop, clear the fault                              |
+| `save_preset(n)`, `save_preset(n, cm)`, `clear_preset(n)`  | Presets                                            |
+| `set_lowest(cm)`, `set_highest(cm)`, `clear_range()`       | Heights between which the desk moves               |
+| `set_locked(bool)`, `set_sensitivity(Sensitivity::HIGH)`, `set_speed(50..100)` | Lock, obstacle detection, highest speed     |
+| `restart_desk()`                                           | Restart, only at rest                              |
+| `is_connected()`, `is_moving()`                            | State                                              |
 
-## Protocol
-
-Both directions use the same frame layout:
-
-```
-F1 F1 CMD LEN <payload> CHECKSUM 7E   ESP -> desk
-F2 F2 CMD LEN <payload> CHECKSUM 7E   desk -> ESP
-```
-
-`CHECKSUM` is the low byte of `CMD + LEN + payload`. Heights are big-endian
-millimetres.
-
-| Direction   | CMD                    | Meaning                                  |
-| ----------- | ---------------------- | ---------------------------------------- |
-| ESP -> desk | `01` / `02`            | nudge up / down                          |
-| ESP -> desk | `03` `04` `25` `26`    | save preset M1-M4                        |
-| ESP -> desk | `05` `06` `27` `28`    | recall preset M1-M4                      |
-| ESP -> desk | `07`                   | request height and presets               |
-| ESP -> desk | `0C`                   | request physical limits                  |
-| ESP -> desk | `1B`                   | move to height (2-byte payload)          |
-| ESP -> desk | `2B`                   | stop / wake up                           |
-| desk -> ESP | `01`                   | current height                           |
-| desk -> ESP | `07`                   | physical limits: max, min                |
-| desk -> ESP | `25`-`28`              | preset height M1-M4                      |
+The [protocol](https://github.com/fuchskurt/DeskShift/blob/HEAD/docs/protocol.md) has all messages.
 
 ## License
 
-[Apache License 2.0](LICENSE).
+[Apache License 2.0](LICENSE)

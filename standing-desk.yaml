@@ -1,8 +1,8 @@
 substitutions:
   name: standing-desk
   friendly_name: "Standing Desk"
-  tx_pin: GPIO17 # ESP TX -> desk controller RX
-  rx_pin: GPIO16 # ESP RX <- desk controller TX
+  tx_pin: GPIO17 # ESP TX -> PB7 of the desk
+  rx_pin: GPIO16 # ESP RX <- PB6 of the desk
 
 esp32:
   board: esp32dev
