@@ -29,6 +29,7 @@ NUMBERS = {
     "lowest_number": "set_lowest_number",
     "highest_number": "set_highest_number",
     "speed_number": "set_speed_number",
+    "descent_number": "set_descent_number",
 }
 TEXT_SENSORS = {
     "status_sensor": "set_status_sensor",
@@ -40,6 +41,8 @@ BINARY_SENSORS = {
     "connected_sensor": "set_connected_sensor",
     "homing_needed_sensor": "set_homing_needed_sensor",
     "hot_sensor": "set_hot_sensor",
+    "slowed_sensor": "set_slowed_sensor",
+    "problem_sensor": "set_problem_sensor",
 }
 PRESET_SENSORS = [f"m{i}_sensor" for i in range(1, 5)]
 # Names of Metric in standing_desk.h.
@@ -74,7 +77,6 @@ METRICS = [
 ]
 CONF_METRICS = "metrics"
 CONF_LOCK_SWITCH = "lock_switch"
-CONF_STANDBY_SWITCH = "standby_switch"
 CONF_SENSITIVITY_SELECT = "sensitivity_select"
 
 CONFIG_SCHEMA = (
@@ -86,7 +88,6 @@ CONFIG_SCHEMA = (
             **{cv.Optional(key): cv.use_id(binary_sensor.BinarySensor) for key in BINARY_SENSORS},
             **{cv.Optional(key): cv.use_id(sensor.Sensor) for key in PRESET_SENSORS},
             cv.Optional(CONF_LOCK_SWITCH): cv.use_id(switch.Switch),
-            cv.Optional(CONF_STANDBY_SWITCH): cv.use_id(switch.Switch),
             cv.Optional(CONF_SENSITIVITY_SELECT): cv.use_id(select.Select),
             cv.Optional(CONF_METRICS, default={}): cv.Schema(
                 {cv.Optional(key): cv.use_id(sensor.Sensor) for key in METRICS}
@@ -133,8 +134,6 @@ async def to_code(config):
             cg.add(var.set_preset_sensor(index, await cg.get_variable(config[key])))
     if CONF_LOCK_SWITCH in config:
         cg.add(var.set_lock_switch(await cg.get_variable(config[CONF_LOCK_SWITCH])))
-    if CONF_STANDBY_SWITCH in config:
-        cg.add(var.set_standby_switch(await cg.get_variable(config[CONF_STANDBY_SWITCH])))
     if CONF_SENSITIVITY_SELECT in config:
         cg.add(var.set_sensitivity_select(await cg.get_variable(config[CONF_SENSITIVITY_SELECT])))
     for key in METRICS:

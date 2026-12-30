@@ -30,6 +30,7 @@ static const float MILLI = 0.001f;
 static const uint8_t DOWN = 0;
 static const uint8_t UP = 1;
 static const uint8_t FLAG_HOT = 1;
+static const uint8_t FLAG_SLOWED = 2;
 static const uint8_t OUTCOME_RUNNING = 1;
 static const uint8_t OUTCOME_REFUSED = 0x10;
 static const uint8_t OUTCOME_WITHDRAWN = 0x20;
@@ -130,7 +131,8 @@ static void publish(binary_sensor::BinarySensor *sens, bool value) {
 void StandingDesk::setup() {
   publish(this->status_sensor_, "Initialising");
   // Template numbers begin with their lowest value.
-  for (auto *num : {this->height_number_, this->lowest_number_, this->highest_number_, this->speed_number_})
+  for (auto *num : {this->height_number_, this->lowest_number_, this->highest_number_, this->speed_number_,
+                    this->descent_number_})
     publish(num, NAN);
   publish(this->connected_sensor_, false);
 }
@@ -377,6 +379,8 @@ void StandingDesk::handle_status_(Reader reader) {
   if (this->homing_needed_sensor_ != nullptr)
     this->homing_needed_sensor_->publish_state(height == NO_HEIGHT);
   publish(this->hot_sensor_, (flags & FLAG_HOT) != 0);
+  publish(this->slowed_sensor_, (flags & FLAG_SLOWED) != 0);
+  publish(this->problem_sensor_, fault != 0);
   if (activity != this->last_activity_) {
     this->last_activity_ = activity;
     publish(this->status_sensor_, activity_name(activity));
@@ -414,9 +418,8 @@ void StandingDesk::handle_settings_(Reader reader) {
   if (!reader.ok())
     return;
   // An older firmware does not send it.
-  const bool is_standby = reader.byte() != 0;
-  if (this->standby_switch_ != nullptr)
-    this->standby_switch_->publish_state(reader.ok() && is_standby);
+  const uint8_t descent = reader.byte();
+  publish(this->descent_number_, reader.ok() && descent >= LEAST_SPEED ? descent : speed);
   if (this->lock_switch_ != nullptr)
     this->lock_switch_->publish_state(is_locked);
   if (this->sensitivity_select_ != nullptr && sensitivity >= 1)
@@ -631,7 +634,7 @@ void StandingDesk::set_sensitivity(Sensitivity sensitivity) {
   this->order_(RequestKind::SET_SENSITIVITY, {static_cast<uint8_t>(sensitivity)});
 }
 void StandingDesk::set_speed(uint8_t percent) { this->order_(RequestKind::SET_SPEED, {percent}); }
-void StandingDesk::set_standby(bool is_on) { this->order_(RequestKind::SET_STANDBY, {static_cast<uint8_t>(is_on)}); }
+void StandingDesk::set_descent(uint8_t percent) { this->order_(RequestKind::SET_DESCENT, {percent}); }
 void StandingDesk::restart_desk() { this->order_(RequestKind::RESTART); }
 
 }  // namespace esphome::standing_desk

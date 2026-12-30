@@ -35,6 +35,7 @@ enum class Activity : uint8_t { SLEEPING, RESTING, LOWERING, RAISING, BACKING_DO
 enum class Sensitivity : uint8_t { LOW = 1, MEDIUM = 2, HIGH = 3 };
 
 static const uint8_t NUM_PRESETS = 4;
+static const uint8_t LEAST_SPEED = 17;  // percent
 static const uint16_t NO_HEIGHT = 0xFFFF;
 static const uint16_t NO_VALUE = 0xFFFF;
 
@@ -77,6 +78,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void set_lowest_number(number::Number *num) { this->lowest_number_ = num; }
   void set_highest_number(number::Number *num) { this->highest_number_ = num; }
   void set_speed_number(number::Number *num) { this->speed_number_ = num; }
+  void set_descent_number(number::Number *num) { this->descent_number_ = num; }
   void set_status_sensor(text_sensor::TextSensor *sens) { this->status_sensor_ = sens; }
   void set_outcome_sensor(text_sensor::TextSensor *sens) { this->outcome_sensor_ = sens; }
   void set_fault_sensor(text_sensor::TextSensor *sens) { this->fault_sensor_ = sens; }
@@ -84,9 +86,10 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void set_connected_sensor(binary_sensor::BinarySensor *sens) { this->connected_sensor_ = sens; }
   void set_homing_needed_sensor(binary_sensor::BinarySensor *sens) { this->homing_needed_sensor_ = sens; }
   void set_hot_sensor(binary_sensor::BinarySensor *sens) { this->hot_sensor_ = sens; }
+  void set_problem_sensor(binary_sensor::BinarySensor *sens) { this->problem_sensor_ = sens; }
+  void set_slowed_sensor(binary_sensor::BinarySensor *sens) { this->slowed_sensor_ = sens; }
   void set_preset_sensor(uint8_t index, sensor::Sensor *sens) { this->preset_sensors_[index] = sens; }
   void set_lock_switch(switch_::Switch *sw) { this->lock_switch_ = sw; }
-  void set_standby_switch(switch_::Switch *sw) { this->standby_switch_ = sw; }
   void set_sensitivity_select(select::Select *sel) { this->sensitivity_select_ = sel; }
   void set_metric(Metric index, sensor::Sensor *sens) { this->metrics_[index] = sens; }
   // Also while it runs.
@@ -125,7 +128,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void set_locked(bool is_locked);
   void set_sensitivity(Sensitivity sensitivity);  // HIGH needs the least force
   void set_speed(uint8_t percent);            // 17-100, also during a movement
-  void set_standby(bool is_on);               // lowers PS in the sleep until the desk restarts
+  void set_descent(uint8_t percent);          // downwards, if it is lower than set_speed
   void restart_desk();
 
   bool is_connected() const { return this->link_ == Link::READY; }
@@ -171,6 +174,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
   number::Number *lowest_number_{nullptr};
   number::Number *highest_number_{nullptr};
   number::Number *speed_number_{nullptr};
+  number::Number *descent_number_{nullptr};
   text_sensor::TextSensor *status_sensor_{nullptr};
   text_sensor::TextSensor *outcome_sensor_{nullptr};
   text_sensor::TextSensor *fault_sensor_{nullptr};
@@ -178,8 +182,9 @@ class StandingDesk : public Component, public uart::UARTDevice {
   binary_sensor::BinarySensor *connected_sensor_{nullptr};
   binary_sensor::BinarySensor *homing_needed_sensor_{nullptr};
   binary_sensor::BinarySensor *hot_sensor_{nullptr};
+  binary_sensor::BinarySensor *slowed_sensor_{nullptr};
+  binary_sensor::BinarySensor *problem_sensor_{nullptr};
   switch_::Switch *lock_switch_{nullptr};
-  switch_::Switch *standby_switch_{nullptr};
   select::Select *sensitivity_select_{nullptr};
   std::array<sensor::Sensor *, NUM_PRESETS> preset_sensors_{};
   std::array<sensor::Sensor *, NUM_METRICS> metrics_{};

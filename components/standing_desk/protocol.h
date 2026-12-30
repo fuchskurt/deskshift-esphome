@@ -34,7 +34,7 @@ enum class RequestKind : uint8_t {
   SET_SENSITIVITY = 0x23,
   LOCK = 0x24,
   SET_SPEED = 0x25,
-  SET_STANDBY = 0x26,
+  SET_DESCENT = 0x27,
   RESTART = 0x30,
 };
 

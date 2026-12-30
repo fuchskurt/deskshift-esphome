@@ -48,6 +48,9 @@ lowest height. **Desk Stop** ends the search at any time.
 - **Desk Stop** is repeated until the desk confirms it.
 - A movement that could not begin within 0.5 s is dropped, also when the desk was away. Settings are only taken while it is connected.
 - A fault keeps the desk at rest until **Acknowledge Fault**. The trigger `on_fault` has its name in `fault`.
+- "Desk Overloaded" is on when the supply was too weak or the load too high for the speed, so that the desk got slower. It goes off with the next movement.
+- "Desk Problem" (a fault), "Desk Needs Reference", "Desk Needs Rest" and "Desk Overloaded" are of the class `problem`, so Home Assistant shows them with
+  the maintenance of the room.
 - "Desk Last Movement" tells why a movement ended or did not start.
 
 ## Heights
@@ -60,6 +63,8 @@ beyond them goes to the limit.
 "Highest Speed" goes from 17 % to 100 % (6.4 mm/s to 38 mm/s) in steps of 1 % and also changes a running movement. The whole way takes 100 s at the lowest
 speed, and the motors may work 120 s in 20 minutes.
 
+"Highest Speed Down" makes the desk slower on its way down. If it is higher than "Highest Speed", it has no effect.
+
 ## Cover
 
 The cover "Desk" has the same movements for voice control and dashboards: 0 % is the lowest height, 100 % the highest.
@@ -68,11 +73,6 @@ The cover "Desk" has the same movements for voice control and dashboards: 0 % is
 
 "Debug Fast Measurements" sends the measurements ten times a second for 10 minutes, to record a movement. Home Assistant adds it disabled: enable it on the
 page of the device, below the diagnostic entities.
-
-## Standby
-
-"Desk Standby" lowers the line `PS` of the controller while the desk sleeps. If the ESP32 loses its supply by that, the desk raises the line again after at most
-10 s and keeps it high until it restarts. The switch is off after each restart of the desk.
 
 ## Stop button
 
@@ -116,7 +116,7 @@ All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses each o
 | `save_preset(n)`, `save_preset(n, cm)`, `clear_preset(n)`  | Presets                                            |
 | `set_lowest(cm)`, `set_highest(cm)`, `clear_range()`       | Heights between which the desk moves               |
 | `set_locked(bool)`, `set_sensitivity(Sensitivity::HIGH)`, `set_speed(17..100)` | Lock, obstacle detection, highest speed     |
-| `set_standby(bool)`                                        | Line `PS` low while the desk sleeps                |
+| `set_descent(17..100)`                                     | Highest speed downwards                            |
 | `restart_desk()`                                           | Restart, only at rest                              |
 | `set_stream_interval(ms)`                                  | Interval of the measurements                       |
 | `is_connected()`, `is_moving()`, `is_raising()`, `is_lowering()`, `get_height()` | State                        |

@@ -25,6 +25,7 @@ standing_desk:
   lowest_number: desk_lowest
   highest_number: desk_highest
   speed_number: desk_speed
+  descent_number: desk_descent
   status_sensor: desk_status
   outcome_sensor: desk_outcome
   fault_sensor: desk_fault
@@ -32,8 +33,9 @@ standing_desk:
   connected_sensor: desk_connected
   homing_needed_sensor: desk_homing_needed
   hot_sensor: desk_hot
+  slowed_sensor: desk_slowed
+  problem_sensor: desk_problem
   lock_switch: desk_lock
-  standby_switch: desk_standby
   sensitivity_select: desk_sensitivity
   m1_sensor: desk_m1_height
   m2_sensor: desk_m2_height
@@ -79,11 +81,25 @@ binary_sensor:
     name: "Desk Needs Reference"
     id: desk_homing_needed
     icon: mdi:home-alert-outline
+    device_class: problem
 
   - platform: template
     name: "Desk Needs Rest"
     id: desk_hot
-    device_class: heat
+    icon: mdi:thermometer-alert
+    device_class: problem
+
+  - platform: template
+    name: "Desk Overloaded"
+    id: desk_slowed
+    icon: mdi:weight
+    device_class: problem
+
+  - platform: template
+    name: "Desk Problem"
+    id: desk_problem
+    icon: mdi:alert
+    device_class: problem
 
   - platform: template
     name: "Desk Moving"
@@ -150,17 +166,6 @@ switch:
       - lambda: id(desk_ctrl)->set_locked(true);
     turn_off_action:
       - lambda: id(desk_ctrl)->set_locked(false);
-
-  - platform: template
-    name: "Desk Standby"
-    id: desk_standby
-    icon: mdi:power-sleep
-    entity_category: config
-    restore_mode: DISABLED
-    turn_on_action:
-      - lambda: id(desk_ctrl)->set_standby(true);
-    turn_off_action:
-      - lambda: id(desk_ctrl)->set_standby(false);
 
   - platform: template
     name: "Debug Fast Measurements"
@@ -239,6 +244,18 @@ number:
     icon: mdi:speedometer
     set_action:
       - lambda: id(desk_ctrl)->set_speed(static_cast<uint8_t>(x));
+
+  - platform: template
+    name: "Highest Speed Down"
+    id: desk_descent
+    min_value: 17
+    max_value: 100
+    step: 1
+    unit_of_measurement: "%"
+    mode: slider
+    icon: mdi:speedometer-slow
+    set_action:
+      - lambda: id(desk_ctrl)->set_descent(static_cast<uint8_t>(x));
 
 button:
   - platform: template
