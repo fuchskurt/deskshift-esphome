@@ -15,8 +15,8 @@ namespace esphome::standing_desk {
 
 // File that `cargo binary` of DeskShift makes: "DSKU", the version (3), a zero, the seal and the firmware.
 // The seal has the length and the CRC-32 of the firmware (4 each).
-static const size_t FILE_HEAD = 16;
-static const size_t FILE_SEAL = 8;
+static constexpr size_t FILE_HEAD = 16;
+static constexpr size_t FILE_SEAL = 8;
 
 class Installer {
  public:
@@ -25,9 +25,12 @@ class Installer {
     KNOCKING,  // it waits for the loader
     WRITING,
     SEALING,
-    DONE,    // the firmware starts
-    ABSENT,  // the loader does not answer
-    FAILED,  // the loader does not take the firmware
+    CHECKING,  // it asks the loader after a seal without an answer
+    DONE,      // the firmware starts
+    ABSENT,    // the loader does not answer
+    FAILED,    // the loader does not take the firmware
+    UNSURE,    // neither the seal nor the loader has an answer: the firmware runs, or the desk is away
+    FOREIGN,   // the loader has another version of its messages
   };
 
   // Install the firmware of a `file`, which has to stay there. `patience` is the time in ms until the loader answers.
@@ -37,14 +40,19 @@ class Installer {
     this->pages_ = (length - FILE_HEAD + PAGE - 1) / PAGE;
     this->page_ = 0;
     this->patience_ = patience;
+    this->has_checked_ = false;
+    this->answers_ = Answers();
     this->go_(State::KNOCKING, now);
   }
   void end() { this->state_ = State::IDLE; }
 
   State state() const { return this->state_; }
   bool is_running() const {
-    return this->state_ == State::KNOCKING || this->state_ == State::WRITING || this->state_ == State::SEALING;
+    return this->state_ == State::KNOCKING || this->state_ == State::WRITING || this->state_ == State::SEALING ||
+           this->state_ == State::CHECKING;
   }
+  // Version of the messages of a FOREIGN loader.
+  uint8_t loader_version() const { return this->answers_.version(); }
   // In percent.
   float progress() const { return this->pages_ == 0 ? 0.0f : 100.0f * this->page_ / this->pages_; }
 
@@ -52,16 +60,21 @@ class Installer {
   std::vector<uint8_t> poll(uint32_t now) {
     if (!this->is_running())
       return {};
-    const bool is_knocking = this->state_ == State::KNOCKING;
-    if (is_knocking && now - this->since_ >= this->patience_) {
-      this->state_ = State::ABSENT;
+    const bool is_checking = this->state_ == State::CHECKING;
+    const bool is_knocking = is_checking || this->state_ == State::KNOCKING;
+    if (is_knocking && now - this->since_ >= (is_checking ? CHECK_MS : this->patience_)) {
+      this->state_ = is_checking ? State::UNSURE : State::ABSENT;
       return {};
     }
     if (this->tries_ > 0 && now - this->last_ < (is_knocking ? HOLD_MS : ANSWER_MS))
       return {};
     if (!is_knocking && this->tries_ >= TRIES) {
-      // The firmware runs already if only the answer to the seal is lost.
-      this->state_ = this->state_ == State::SEALING ? State::DONE : State::FAILED;
+      // A seal without an answer is no success: the loader tells whether the firmware is whole.
+      if (this->state_ == State::SEALING) {
+        this->go_(State::CHECKING, now);
+      } else {
+        this->state_ = State::FAILED;
+      }
       return {};
     }
     this->tries_ = std::min<uint8_t>(this->tries_ + 1, TRIES);
@@ -81,9 +94,12 @@ class Installer {
     uint8_t state;
     uint8_t kind;
     uint8_t number;
-    if (!this->answers_.receive(byte, kind, number, state))
+    if (!this->answers_.receive(byte, kind, number, state)) {
+      if (this->answers_.is_foreign() && this->is_running())
+        this->state_ = State::FOREIGN;
       return;
-    const bool is_done = (state & 1) != 0;
+    }
+    const bool is_done = (state & DONE_BIT) != 0;
     if (this->state_ == State::KNOCKING && kind == 'H') {
       this->go_(State::WRITING, now);
     } else if (this->state_ == State::WRITING && kind == 'P' && number == this->page_ && is_done) {
@@ -91,6 +107,16 @@ class Installer {
       this->go_(this->page_ < this->pages_ ? State::WRITING : State::SEALING, now);
     } else if (this->state_ == State::SEALING && kind == 'S') {
       this->state_ = is_done ? State::DONE : State::FAILED;
+    } else if (this->state_ == State::CHECKING && kind == 'H') {
+      if ((state & WHOLE_BIT) != 0) {
+        this->state_ = State::DONE;
+      } else if (this->has_checked_) {
+        this->state_ = State::FAILED;
+      } else {
+        // The loader has lost its supply before the seal.
+        this->has_checked_ = true;
+        this->go_(State::SEALING, now);
+      }
     }
   }
 
@@ -103,16 +129,27 @@ class Installer {
       uint32_t sum = 0;
       for (size_t i = 0; i < 4; i++)
         sum |= static_cast<uint32_t>(this->last_[4 + i]) << (8 * i);
-      if ((this->last_[0] & 0x80) == 0 || this->last_[3] != LOADER_VERSION || sum != crc32(this->last_.data(), 4))
+      if ((this->last_[0] & 0x80) == 0 || sum != crc32(this->last_.data(), 4))
         return false;
+      if (this->last_[3] != LOADER_VERSION) {
+        this->is_foreign_ = true;
+        this->version_ = this->last_[3];
+        return false;
+      }
       kind = this->last_[0] & 0x7F;
       number = this->last_[1];
       state = this->last_[2];
       return true;
     }
 
+    // Whether an answer had another version of the messages, and that version.
+    bool is_foreign() const { return this->is_foreign_; }
+    uint8_t version() const { return this->version_; }
+
    protected:
     std::array<uint8_t, 8> last_{};
+    uint8_t version_{LOADER_VERSION};
+    bool is_foreign_{false};
   };
 
   static std::vector<uint8_t> frame(uint8_t kind, uint8_t number, const std::vector<uint8_t> &content) {
@@ -125,12 +162,17 @@ class Installer {
   }
 
  protected:
-  static const size_t PAGE = 2048;
-  static const uint8_t LOADER_VERSION = 1;
-  static const uint8_t TRIES = 8;
-  static const uint32_t ANSWER_MS = 500;
+  static constexpr size_t PAGE = 2048;
+  static constexpr uint8_t LOADER_VERSION = 1;
+  // Bits of the state of the loader: the request is done, and there is a whole firmware.
+  static constexpr uint8_t DONE_BIT = 1;
+  static constexpr uint8_t WHOLE_BIT = 2;
+  static constexpr uint8_t TRIES = 8;
+  static constexpr uint32_t ANSWER_MS = 500;
   // The loader listens 500 ms after a reset, and finds the next request after a pause of 30 ms.
-  static const uint32_t HOLD_MS = 40;
+  static constexpr uint32_t HOLD_MS = 40;
+  // Time in which a loader without a whole firmware answers a `Hold`.
+  static constexpr uint32_t CHECK_MS = 1000;
 
   void go_(State state, uint32_t now) {
     this->state_ = state;
@@ -147,6 +189,7 @@ class Installer {
   uint32_t patience_{0};
   uint32_t since_{0};
   uint8_t tries_{0};
+  bool has_checked_{false};
   State state_{State::IDLE};
 };
 

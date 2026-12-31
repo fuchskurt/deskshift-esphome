@@ -97,10 +97,19 @@ The ESP32 contains the firmware of the desk, `components/standing_desk/firmware.
 1. Install the new version of this component on the ESP32 as usual.
 2. Press **Install** at "Desk Firmware Update" while the desk rests. It takes some seconds. Position, presets and settings stay.
 
-The motors stay off during the installation. If the supply is lost, the ESP32 begins again by itself when the desk is back. If the desk does not answer at all, wait a minute, press **Install**
-and switch the desk off and on within 30 s. The ESP32 has to stay on meanwhile, for example by USB.
+The motors stay off during the installation. If the supply is lost, the ESP32 begins again when the desk is back, at most three times by itself and then
+with **Install**. An installation counts as done only when the loader or the new firmware confirms it. Otherwise "Desk Last Movement" tells "Update failed", and the log has the reason.
+
+| Desk                                  | Steps                                                                                   |
+| ------------------------------------- | --------------------------------------------------------------------------------------- |
+| Does not answer at all                | Wait a minute, press **Install** and switch the desk off and on within 30 s             |
+| Answers, but does not restart         | Press **Install**. When the log asks for it, switch the desk off and on within 30 s. A firmware that resets by itself needs no switching |
+| Moves, or refuses the restart as not at rest | The installation is refused. Stop the desk, or switch it off for a minute and take the first row |
+
+The ESP32 has to stay on while the desk is off, for example by USB.
 
 The desk needs the loader of DeskShift, which a [probe](https://github.com/fuchskurt/DeskShift/blob/HEAD/docs/flashing.md) writes once. Without it the update fails, and the old firmware goes on.
+Only a probe replaces the loader. If the log tells that the loader has another version of its messages, install the version of this component that belongs to it.
 
 Another file, for example one of your own build, replaces the one of this component:
 
@@ -179,6 +188,17 @@ All keys but `uart_id` are optional. `standing-desk-controller.yaml` uses all bu
 `ForgetTime` has no method, because it takes the protection of the motors from heat away.
 
 The [protocol](https://github.com/fuchskurt/DeskShift/blob/HEAD/docs/protocol.md) has all messages.
+
+## Test
+
+`components/standing_desk/installer.h` runs on a PC against a model of the loader:
+
+```sh
+g++ -std=c++17 -Wall -Wextra -O0 -Icomponents/standing_desk tests/installer_test.cpp -o installer_test
+./installer_test components/standing_desk/firmware.update
+```
+
+Run it with `-O0` and with `-Os`. It prints `ok`.
 
 ## License
 

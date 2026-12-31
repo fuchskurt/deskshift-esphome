@@ -19,9 +19,12 @@ static const uint32_t STOP_RETRY_MS = 30;
 static const uint8_t STOP_TRIES = 20;
 // Requests of the restart for an installation.
 static const uint8_t INSTALL_TRIES = 5;
+// Requests of the identity after a seal without an answer, as long as RESTART_MS.
+static const uint8_t CHECK_TRIES = 15;
 // Further restarts if the loader does not answer after one.
 static const uint8_t RESTARTS = 2;
-// A loader is looked for while the desk is silent.
+// A loader is looked for while the desk is silent. A `Hold` that meets it delays a whole firmware by 5 s.
+// A loader that begins its 5 s with each `Hold` starts a whole firmware only with an interval above 5 s.
 static const uint32_t LOOK_MS = 7000;
 static const uint32_t PAUSE_MS = 200;
 // Time until the loader answers after a restart, and that for switching a silent desk off and on.
@@ -284,7 +287,13 @@ void StandingDesk::run_install_(uint32_t now) {
   while (this->available() && this->read_byte(&byte)) {
     if (this->install_ == Install::RUNNING) {
       this->installer_.receive(byte, now);
-    } else if (this->parser_.receive(byte, packet) && this->install_tries_ > 0 && packet.tag == this->install_tag_) {
+    } else if (!this->parser_.receive(byte, packet)) {
+      continue;
+    } else if (this->install_ == Install::STARTING) {
+      // Only a whole firmware runs.
+      this->end_install_(nullptr);
+      return;
+    } else if (this->install_tries_ > 0 && packet.tag == this->install_tag_) {
       if (static_cast<ReplyKind>(packet.kind) == ReplyKind::INVALID) {
         this->end_install_("the desk is not at rest");
         return;
@@ -294,16 +303,26 @@ void StandingDesk::run_install_(uint32_t now) {
       this->installer_.begin(this->file_, this->file_length_, RESTART_MS, now);
     }
   }
-  if (this->install_ == Install::RESTARTING) {
+  if (this->install_ != Install::RUNNING) {
+    const bool is_starting = this->install_ == Install::STARTING;
     if (this->install_tries_ > 0 && now - this->last_install_ms_ < ORDER_MS)
       return;
-    if (this->install_tries_ >= INSTALL_TRIES) {
-      this->end_install_("the desk does not answer");
+    if (is_starting && this->install_tries_ >= CHECK_TRIES) {
+      this->end_install_("neither the loader nor the firmware answers after the seal");
+      return;
+    }
+    if (!is_starting && this->install_tries_ >= INSTALL_TRIES) {
+      // A firmware that does not obey is replaced after its next reset.
+      ESP_LOGW(TAG, "The desk does not restart: switch it off and on within %u s",
+               static_cast<unsigned>(SILENT_MS / 1000));
+      this->restarts_left_ = 0;
+      this->install_ = Install::RUNNING;
+      this->installer_.begin(this->file_, this->file_length_, SILENT_MS, now);
       return;
     }
     this->install_tries_++;
     this->last_install_ms_ = now;
-    this->install_tag_ = this->request_(RequestKind::RESTART);
+    this->install_tag_ = this->request_(is_starting ? RequestKind::IDENTIFY : RequestKind::RESTART);
     return;
   }
   const std::vector<uint8_t> frame = this->installer_.poll(now);
@@ -326,6 +345,17 @@ void StandingDesk::run_install_(uint32_t now) {
     case Installer::State::FAILED:
       this->end_install_("the loader does not take the firmware");
       break;
+    case Installer::State::UNSURE:
+      this->install_tries_ = 0;
+      this->install_ = Install::STARTING;
+      break;
+    case Installer::State::FOREIGN: {
+      char text[96];
+      snprintf(text, sizeof(text), "the loader has version %u of its messages, which this component does not know",
+               static_cast<unsigned>(this->installer_.loader_version()));
+      this->end_install_(text);
+      break;
+    }
     default:
       break;
   }

@@ -203,6 +203,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
     NONE,
     RESTARTING,  // the firmware has to start the loader
     RUNNING,     // the loader has the line
+    STARTING,    // the firmware has to answer after a seal without an answer
   };
 
   void run_install_(uint32_t now);
