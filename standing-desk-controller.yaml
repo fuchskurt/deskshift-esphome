@@ -114,6 +114,11 @@ binary_sensor:
     device_class: moving
     lambda: return id(desk_ctrl)->is_active();
 
+update:
+  - platform: standing_desk
+    name: "Desk Firmware Update"
+    id: desk_update
+
 cover:
   - platform: template
     name: "Desk"
@@ -203,6 +208,7 @@ event:
       - "Stopped: supply too low"
       - "Stopped: unknown reason"
       - "No answer"
+      - "Update failed"
 
 switch:
   - platform: template
