@@ -120,7 +120,8 @@ update:
     file: firmware.update  # next to the YAML file
 ```
 
-`update.perform` with `force_update: true` also installs the same version again.
+Home Assistant offers only a newer version. **Reinstall Desk Firmware** installs the one in the ESP32 in any case, also an older one or the same one again. In an automation,
+`update.perform` with `force_update: true` does it.
 
 ## Debug
 
