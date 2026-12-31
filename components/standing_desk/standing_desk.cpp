@@ -17,6 +17,16 @@ static const char *const TAG = "standing_desk";
 static const uint32_t RENEW_MS = 100;
 static const uint32_t STOP_RETRY_MS = 30;
 static const uint8_t STOP_TRIES = 20;
+// Requests of the restart for an installation.
+static const uint8_t INSTALL_TRIES = 5;
+// A loader is looked for while the desk is silent.
+static const uint32_t LOOK_MS = 7000;
+static const uint32_t PAUSE_MS = 200;
+// Time until the loader answers after a restart, and that for switching a silent desk off and on.
+static const uint32_t RESTART_MS = 3000;
+static const uint32_t SILENT_MS = 30000;
+// Bit of the state of the loader: it has a whole firmware.
+static const uint8_t LOADER_WHOLE = 2;
 static const uint32_t GREET_MS = 1000;
 static const uint32_t METRICS_MS = 60000;
 static const uint32_t FAST_MS = 100;
@@ -185,9 +195,19 @@ void StandingDesk::dump_config() {
 }
 
 void StandingDesk::loop() {
+  if (this->is_installing()) {
+    this->run_install_(millis());
+    this->tell_outcomes_();
+    return;
+  }
   uint8_t byte;
   Packet packet;
   while (this->available() && this->read_byte(&byte)) {
+    uint8_t kind;
+    uint8_t number;
+    uint8_t state;
+    if (this->link_ == Link::SILENT && this->answers_.receive(byte, kind, number, state) && kind == 'H')
+      this->is_empty_ = (state & LOADER_WHOLE) == 0;
     if (this->parser_.receive(byte, packet)) {
       this->last_frame_ms_ = millis();
       if (this->link_ == Link::SILENT)
@@ -215,6 +235,8 @@ void StandingDesk::loop() {
   }
   if (now - this->last_greeting_ms_ >= GREET_MS)
     this->greet_(now);
+  if (this->link_ == Link::SILENT)
+    this->look_for_loader_(now);
   if (this->has_moved_ && !this->is_active() && now - this->last_activity_ms_ >= REST_MS) {
     this->has_moved_ = false;
     this->request_(RequestKind::METRICS);
@@ -223,6 +245,103 @@ void StandingDesk::loop() {
     this->store_waiting_(now);
   this->send_order_(now);
   this->tell_outcomes_();
+}
+
+bool StandingDesk::install(const uint8_t *file, size_t length) {
+  if (this->is_installing() || length <= FILE_HEAD)
+    return false;
+  if (this->is_active() || this->is_renewing_) {
+    ESP_LOGW(TAG, "Installation refused: the desk moves");
+    this->refuse_("desk moves");
+    return false;
+  }
+  this->file_ = file;
+  this->file_length_ = length;
+  this->install_tries_ = 0;
+  // Each installation of a desk without a firmware needs a new answer of its loader.
+  this->is_empty_ = false;
+  this->last_install_ms_ = 0;
+  this->stops_left_ = 0;
+  // A desk without a firmware is in its loader already.
+  const bool is_running = this->link_ != Link::SILENT;
+  this->forget_();
+  this->set_link_(Link::SILENT);
+  publish(this->status_sensor_, "Updating");
+  this->fast_loop_.start();
+  this->install_ = is_running ? Install::RESTARTING : Install::RUNNING;
+  if (!is_running)
+    this->installer_.begin(file, length, SILENT_MS, millis());
+  ESP_LOGI(TAG, "Installing a firmware");
+  return true;
+}
+
+void StandingDesk::run_install_(uint32_t now) {
+  uint8_t byte;
+  Packet packet;
+  while (this->available() && this->read_byte(&byte)) {
+    if (this->install_ == Install::RUNNING) {
+      this->installer_.receive(byte, now);
+    } else if (this->parser_.receive(byte, packet) && this->install_tries_ > 0 && packet.tag == this->install_tag_) {
+      if (static_cast<ReplyKind>(packet.kind) == ReplyKind::INVALID) {
+        this->end_install_("the desk is not at rest");
+        return;
+      }
+      // It restarts now, or it did already.
+      this->install_ = Install::RUNNING;
+      this->installer_.begin(this->file_, this->file_length_, RESTART_MS, now);
+    }
+  }
+  if (this->install_ == Install::RESTARTING) {
+    if (this->install_tries_ > 0 && now - this->last_install_ms_ < ORDER_MS)
+      return;
+    if (this->install_tries_ >= INSTALL_TRIES) {
+      this->end_install_("the desk does not answer");
+      return;
+    }
+    this->install_tries_++;
+    this->last_install_ms_ = now;
+    this->install_tag_ = this->request_(RequestKind::RESTART);
+    return;
+  }
+  const std::vector<uint8_t> frame = this->installer_.poll(now);
+  if (!frame.empty())
+    this->write_array(frame);
+  switch (this->installer_.state()) {
+    case Installer::State::DONE:
+      this->end_install_(nullptr);
+      break;
+    case Installer::State::ABSENT:
+      this->end_install_("the loader does not answer, it needs a probe once");
+      break;
+    case Installer::State::FAILED:
+      this->end_install_("the loader does not take the firmware");
+      break;
+    default:
+      break;
+  }
+}
+
+void StandingDesk::end_install_(const char *error) {
+  if (error == nullptr) {
+    ESP_LOGI(TAG, "The firmware is installed");
+  } else {
+    ESP_LOGE(TAG, "Installation failed: %s", error);
+    this->report_("Update failed", true);
+  }
+  this->install_ = Install::NONE;
+  this->installer_.end();
+  this->fast_loop_.stop();
+  this->last_look_ms_ = millis();
+  publish(this->status_sensor_, "Disconnected");
+}
+
+// A loader without a whole firmware waits for one. A loader with one starts it a little later.
+void StandingDesk::look_for_loader_(uint32_t now) {
+  // It finds a request only after a pause.
+  if (now - this->last_look_ms_ < LOOK_MS || now - this->last_greeting_ms_ < PAUSE_MS)
+    return;
+  this->last_look_ms_ = now;
+  this->write_array(Installer::frame('H', 0, {}));
 }
 
 // Ask for all that is missing, and for the state as a sign of life.
@@ -314,6 +433,8 @@ void StandingDesk::set_link_(Link link) {
   if (was_ready || link == Link::READY)
     publish(this->connected_sensor_, link == Link::READY);
   // Nothing that was asked for before happens after a pause.
+  if (link == Link::SILENT)
+    this->firmware_.clear();
   if (link == Link::SILENT || link == Link::INCOMPATIBLE) {
     if (!this->orders_.empty())
       this->report_("No answer", true);
@@ -470,6 +591,8 @@ void StandingDesk::handle_identity_(Reader reader) {
            reset);
   char version[12];
   snprintf(version, sizeof(version), "%u.%u.%u", major, minor, patch);
+  this->firmware_ = version;
+  this->is_empty_ = false;
   publish(this->firmware_sensor_, version);
   for (auto *num : {this->height_number_, this->lowest_number_, this->highest_number_}) {
     if (num != nullptr) {
@@ -780,6 +903,9 @@ void StandingDesk::send_stop_() {
 }
 
 void StandingDesk::stop() {
+  // Nothing moves, and the loader has the line.
+  if (this->is_installing())
+    return;
   // Without renewals the desk stops, even if no stop arrives.
   this->is_renewing_ = false;
   this->drop_starts_();

@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#include "installer.h"
 #include "protocol.h"
 
 #include "esphome/components/binary_sensor/binary_sensor.h"
@@ -148,6 +149,16 @@ class StandingDesk : public Component, public uart::UARTDevice {
   void forget_lessons();  // all that the desk has learned from its ways
   void reset_desk();      // also position, settings, presets and counts, only at rest
 
+  // Install the firmware of a `file` with this length, which has to stay there. Returns whether it begins.
+  bool install(const uint8_t *file, size_t length);
+  bool is_installing() const { return this->install_ != Install::NONE; }
+  float get_install_progress() const { return this->installer_.progress(); }
+  // Whether the loader of the desk waits for a firmware.
+  bool is_empty() const { return this->is_empty_; }
+  bool is_silent() const { return this->link_ == Link::SILENT; }
+  // Version of the firmware, empty while it is not known.
+  const std::string &get_firmware() const { return this->firmware_; }
+
   bool is_connected() const { return this->link_ == Link::READY; }
   bool is_moving() const { return this->is_renewing_; }
   bool is_raising() const {
@@ -187,6 +198,16 @@ class StandingDesk : public Component, public uart::UARTDevice {
     uint32_t since_ms;
   };
 
+  // Part of an installation.
+  enum class Install : uint8_t {
+    NONE,
+    RESTARTING,  // the firmware has to start the loader
+    RUNNING,     // the loader has the line
+  };
+
+  void run_install_(uint32_t now);
+  void end_install_(const char *error);
+  void look_for_loader_(uint32_t now);
   void greet_(uint32_t now);
   void set_link_(Link link);
   void forget_();
@@ -233,6 +254,12 @@ class StandingDesk : public Component, public uart::UARTDevice {
   CallbackManager<void(std::string)> fault_callback_;
   CallbackManager<void(std::string, bool)> outcome_callback_;
 
+  Installer installer_;
+  Installer::Answers answers_;
+  HighFrequencyLoopRequester fast_loop_;
+  std::string firmware_;
+  const uint8_t *file_{nullptr};
+  size_t file_length_{0};
   Parser parser_;
   std::deque<Order> orders_;
   std::vector<Result> outcomes_;
@@ -244,6 +271,8 @@ class StandingDesk : public Component, public uart::UARTDevice {
   uint32_t last_order_ms_{0};
   uint32_t last_greeting_ms_{0};
   uint32_t last_height_ms_{0};
+  uint32_t last_install_ms_{0};
+  uint32_t last_look_ms_{0};
   uint32_t last_metrics_ms_{0};
   uint32_t last_renewal_ms_{0};
   uint32_t last_stop_ms_{0};
@@ -264,6 +293,9 @@ class StandingDesk : public Component, public uart::UARTDevice {
   uint8_t stops_left_{0};
   uint8_t tag_{0};
   uint8_t waiting_presets_{0};  // a bit for each preset that is stored at rest
+  uint8_t install_tag_{0};
+  uint8_t install_tries_{0};
+  Install install_{Install::NONE};
   Link link_{Link::SILENT};
   bool has_identity_{false};
   bool has_incident_{false};
@@ -271,6 +303,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
   bool has_outcome_{false};
   bool has_settings_{false};
   bool has_stream_{false};
+  bool is_empty_{false};
   bool is_fast_{false};
   bool is_fault_told_{false};
   bool is_range_known_{false};

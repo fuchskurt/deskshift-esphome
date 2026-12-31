@@ -90,6 +90,29 @@ speed, and the motors may work 120 s in 20 minutes.
 The cover "Desk" has the same movements for voice control and dashboards: 0 % is "Lowest Height", 100 % is
 "Highest Height". When these change, a stored percentage means another height. A desk beyond them shows 0 % or 100 %.
 
+## Firmware of the desk
+
+The ESP32 contains the firmware of the desk, `components/standing_desk/firmware.update`. "Desk Firmware Update" offers it when its version differs from that in the desk:
+
+1. Install the new version of this component on the ESP32 as usual.
+2. Press **Install** at "Desk Firmware Update" while the desk rests. It takes some seconds. Position, presets and settings stay.
+
+The motors stay off during the installation. If the supply is lost, the ESP32 begins again by itself when the desk is back. If the desk does not answer at all, wait a minute, press **Install**
+and switch the desk off and on within 30 s.
+
+The desk needs the loader of DeskShift, which a [probe](https://github.com/fuchskurt/DeskShift/blob/HEAD/docs/flashing.md) writes once. Without it the update fails, and the old firmware goes on.
+
+Another file, for example one of your own build, replaces the one of this component:
+
+```yaml
+update:
+  - platform: standing_desk
+    name: "Desk Firmware Update"
+    file: firmware.update  # next to the YAML file
+```
+
+`update.perform` with `force_update: true` also installs the same version again.
+
 ## Debug
 
 "Debug Fast Measurements" sends the measurements ten times a second for 10 minutes, to record a movement. Home Assistant adds it disabled: enable it on the
