@@ -98,7 +98,7 @@ The ESP32 contains the firmware of the desk, `components/standing_desk/firmware.
 2. Press **Install** at "Desk Firmware Update" while the desk rests. It takes some seconds. Position, presets and settings stay.
 
 The motors stay off during the installation. If the supply is lost, the ESP32 begins again by itself when the desk is back. If the desk does not answer at all, wait a minute, press **Install**
-and switch the desk off and on within 30 s.
+and switch the desk off and on within 30 s. The ESP32 has to stay on meanwhile, for example by USB.
 
 The desk needs the loader of DeskShift, which a [probe](https://github.com/fuchskurt/DeskShift/blob/HEAD/docs/flashing.md) writes once. Without it the update fails, and the old firmware goes on.
 

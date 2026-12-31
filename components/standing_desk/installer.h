@@ -129,7 +129,7 @@ class Installer {
   static const uint8_t LOADER_VERSION = 1;
   static const uint8_t TRIES = 8;
   static const uint32_t ANSWER_MS = 500;
-  // The loader listens 150 ms after a reset, and finds the next request after a pause of 30 ms.
+  // The loader listens 500 ms after a reset, and finds the next request after a pause of 30 ms.
   static const uint32_t HOLD_MS = 40;
 
   void go_(State state, uint32_t now) {

@@ -295,6 +295,7 @@ class StandingDesk : public Component, public uart::UARTDevice {
   uint8_t waiting_presets_{0};  // a bit for each preset that is stored at rest
   uint8_t install_tag_{0};
   uint8_t install_tries_{0};
+  uint8_t restarts_left_{0};
   Install install_{Install::NONE};
   Link link_{Link::SILENT};
   bool has_identity_{false};

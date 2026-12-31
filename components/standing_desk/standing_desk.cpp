@@ -19,6 +19,8 @@ static const uint32_t STOP_RETRY_MS = 30;
 static const uint8_t STOP_TRIES = 20;
 // Requests of the restart for an installation.
 static const uint8_t INSTALL_TRIES = 5;
+// Further restarts if the loader does not answer after one.
+static const uint8_t RESTARTS = 2;
 // A loader is looked for while the desk is silent.
 static const uint32_t LOOK_MS = 7000;
 static const uint32_t PAUSE_MS = 200;
@@ -268,6 +270,7 @@ bool StandingDesk::install(const uint8_t *file, size_t length) {
   this->set_link_(Link::SILENT);
   publish(this->status_sensor_, "Updating");
   this->fast_loop_.start();
+  this->restarts_left_ = is_running ? RESTARTS : 0;
   this->install_ = is_running ? Install::RESTARTING : Install::RUNNING;
   if (!is_running)
     this->installer_.begin(file, length, SILENT_MS, millis());
@@ -311,7 +314,14 @@ void StandingDesk::run_install_(uint32_t now) {
       this->end_install_(nullptr);
       break;
     case Installer::State::ABSENT:
-      this->end_install_("the loader does not answer, it needs a probe once");
+      // This ESP was busy while the loader listened.
+      if (this->restarts_left_ > 0) {
+        this->restarts_left_--;
+        this->install_tries_ = 0;
+        this->install_ = Install::RESTARTING;
+        break;
+      }
+      this->end_install_("the loader does not answer. If that repeats, it is missing and needs a probe once");
       break;
     case Installer::State::FAILED:
       this->end_install_("the loader does not take the firmware");
@@ -323,7 +333,7 @@ void StandingDesk::run_install_(uint32_t now) {
 
 void StandingDesk::end_install_(const char *error) {
   if (error == nullptr) {
-    ESP_LOGI(TAG, "The firmware is installed");
+    ESP_LOGI(TAG, "The firmware is sent, the desk starts it");
   } else {
     ESP_LOGE(TAG, "Installation failed: %s", error);
     this->report_("Update failed", true);
