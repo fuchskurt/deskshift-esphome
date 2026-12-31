@@ -117,6 +117,7 @@ binary_sensor:
 update:
   - platform: standing_desk
     name: "Desk Firmware Update"
+    id: desk_update
 
 cover:
   - platform: template
